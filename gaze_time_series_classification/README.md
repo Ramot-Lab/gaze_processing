@@ -15,7 +15,7 @@ python -m gaze_time_series_classification.run --skip-inception
 python -m gaze_time_series_classification.run --method model_based --date 11_11_26   # pick the Stage 1 run
 ```
 
-**From the full pipeline.** `run_full_pipeline.py` runs this as its last stage, on the same Stage 1 run as the rest of the pipeline. It launches it with the `gaze_tsc` python (`config.TSC_PYTHON`; override with the `GAZE_TSC_PYTHON` env var) and streams its output into the pipeline log. `python run_full_pipeline.py model_based --skip-tsc` leaves it out.
+**From the full pipeline.** `run_full_pipeline.py` runs this as its last stage, on the same Stage 1 run as the rest of the pipeline. It launches it with the `gaze_tsc` python (`config.TSC_PYTHON`; override with the `GAZE_TSC_PYTHON` env var) and streams its output into the pipeline log. The pipeline runs MiniRocket and the baselines only (`--skip-inception`, decision 2026-12-01); InceptionTime is run separately with the commands above. `python run_full_pipeline.py model_based --skip-tsc` leaves it out.
 
 **Local files.** The window cache, fold checkpoints and log are kept in this folder (`_cache_*`, `_checkpoints_*`, `_logs_*`, git-ignored), named by method and Stage 1 date. A rerun after a crash or a share drop resumes from the finished folds.
 

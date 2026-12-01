@@ -71,7 +71,10 @@ def _run_gaze_time_series_classification(annotation_method, date_str):
         raise FileNotFoundError(f"gaze_tsc python not found at {tsc_cfg.TSC_PYTHON} "
                                 "(create the env - see gaze_time_series_classification/README.md)")
     cmd = [tsc_cfg.TSC_PYTHON, "-u", "-m", "gaze_time_series_classification.run",
-           "--method", annotation_method, "--date", date_str]
+           "--method", annotation_method, "--date", date_str,
+           # InceptionTime left out of the pipeline for now (decision 2026-12-01: ~a day on
+           # this CPU); run it separately with gaze_time_series_classification.run.
+           "--skip-inception"]
     proc = subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(__file__)),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for line in proc.stdout:
