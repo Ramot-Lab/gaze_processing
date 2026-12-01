@@ -427,8 +427,9 @@ def layout(feature_options):
                                    options=sorted(load_variant(AVAILABLE_VARIANTS[0])["means"]["Participant"]),
                                    style={"width": "520px"})], className="ctl", id="mk-highlight-wrap"),
         ], style={"fontSize": "13px", "marginBottom": "4px"}),
-        dcc.Loading(dcc.Graph(id="mk-2d")),
+        # 3D rotating plot above the 2D plots (Noam 2026-12-01)
         dcc.Loading(dcc.Graph(id="mk-3d")),
+        dcc.Loading(dcc.Graph(id="mk-2d")),
         html.Div([html.B("Name this variant's PCs (saved per variant; shown in the correlation heatmap):")]
                  + [html.Div([f"{pc}:", dcc.Input(id=f"mk-name-{pc}", type="text", debounce=True, value="",
                                                    placeholder=f"name {pc}…", style={"width": "220px"})],

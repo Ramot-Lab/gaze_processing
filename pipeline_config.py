@@ -50,12 +50,17 @@ TEXT_BOUNDARY_RATIO = 0.22
 # Behavioral/demographic summary table (decision 2026-11-12) - the single source for
 # demographics, cognitive tests and the Tobii_Sucks flag (exclusion_policy,
 # feature_pipeline.merge_ido_table). Copied into each run's features/non_SDMT/demographics/.
-BEHAVIORAL_SUMMARY_XLSX = "/Volumes/ramot/Noam_M/df_clean_behavioral_summary_20261110_183415.xlsx"
+# Resolved against whichever mount holds Noam_M (find_ramot_mount, below) - was hardcoded
+# to /Volumes/ramot/Noam_M, which silently broke demographics/Tobii_Sucks lookups when the
+# share is mounted as /Volumes/Noam_M.
+BEHAVIORAL_SUMMARY_XLSX_NAME = "df_clean_behavioral_summary_20261110_183415.xlsx"
 
 
 def find_ramot_mount():
     """Whichever /Volumes/ramot* actually has the expected Noam_M path mounted right now."""
-    candidates = ["/Volumes/ramot"] + [f"/Volumes/ramot-{i}" for i in range(1, 10)]
+    # "/Volumes" covers the share mounted directly at its Noam_M folder (/Volumes/Noam_M),
+    # so noam_m_root() still resolves to <mount>/Noam_M.
+    candidates = ["/Volumes/ramot"] + [f"/Volumes/ramot-{i}" for i in range(1, 10)] + ["/Volumes"]
     for c in candidates:
         if os.path.isdir(os.path.join(c, "Noam_M", "Results", "Behavior", "processing_results")):
             return c
@@ -64,6 +69,12 @@ def find_ramot_mount():
 
 def noam_m_root():
     return os.path.join(find_ramot_mount(), "Noam_M")
+
+
+try:
+    BEHAVIORAL_SUMMARY_XLSX = os.path.join(noam_m_root(), BEHAVIORAL_SUMMARY_XLSX_NAME)
+except FileNotFoundError:  # share not mounted - keep the old default; readers report the miss
+    BEHAVIORAL_SUMMARY_XLSX = os.path.join("/Volumes/ramot/Noam_M", BEHAVIORAL_SUMMARY_XLSX_NAME)
 
 
 def main_data_path():

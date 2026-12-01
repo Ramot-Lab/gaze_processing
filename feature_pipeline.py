@@ -20,6 +20,7 @@ from sklearn.preprocessing import StandardScaler
 
 from participant_gaze_data_manager import ParticipantGazeDataManager
 from trial_manager import TrialManager
+from constants import KEY_CALIBRATION_INFO
 import pipeline_config
 import saccade_latency_analysis
 
@@ -57,6 +58,25 @@ TRIAL_FEATURE_ATTRS = [
 
 MIN_TRIALS_RELIABILITY = 150   # internal to trial-level reliability split-half
 MIN_PANELS_RELIABILITY = 4     # internal to panel-level reliability split-half
+# Participant-level rule (decision Noam 2026-11-29), applied to EACH feature separately:
+# a panel counts for a feature only if that feature has a value there after its own
+# exclusions (preprocessing exclusions remove a panel for every feature; a feature-specific
+# exclusion only blanks that feature). The participant value is the mean of panel means
+# over those panels, and is NaN for that feature alone if fewer than this many remain.
+# Every such feature gets a <base>_n_panels column (not a feature - see
+# _select_feature_columns). Not applied to: score (mean over all valid panels),
+# saccade latency (separate non-SDMT task), calibration (data-quality covariate),
+# Markov PCs (Markov's own >= 4 panel rule).
+MIN_PANELS_PER_FEATURE = 2
+N_PANELS_SUFFIX = "_n_panels"
+# SDMT time budget (decision Noam 2026-11-29, sdmt_decomposition/gaze_time_partition.py):
+# per-trial time in each part of the gaze-anchored partition, = panel sum / number of
+# targets inside the analysed windows (the "Ttrial" version - per trial, like every other
+# trial feature, never divided by the score). Panel-level columns; participant level adds
+# _mean/_std. A panel with > MISSED_TARGET_PCT_LIMIT % of its targets never fixated is
+# blanked for these features only.
+TIME_BUDGET_PARTS = ["encode_pre", "encode_recheck", "encode_post", "search", "rest"]
+TIME_BUDGET_FEATURES = [f"time_Ttrial_{p}" for p in TIME_BUDGET_PARTS] + ["time_Ttrial_window"]
 # Saccade-latency trial counts (compiled_latencies.csv) are far lower than in-task
 # trials/panels - 60 gives a 30-value-per-half split (max_l = min_count // 2), a better
 # inclusion/data-richness trade-off than reusing MIN_TRIALS_RELIABILITY (150, above this
@@ -66,6 +86,34 @@ MIN_SACCADE_LATENCY_RELIABILITY = 60
 MIN_FIXATION_BCEA_RELIABILITY = 60
 MIN_PSO_DURATION_RELIABILITY = 60
 RELIABILITY_REPETITIONS = 1000
+# Reliability summary (decision Noam 2026-12-01): one Spearman-Brown-corrected split-half
+# value per participant-level feature, used to filter the reduced correlation heatmaps and
+# the feature PCA. Method by the feature's own unit:
+#   trial-level / per-event features -> the pipeline's own trial/event split (A):
+#       MIN_TRIALS_RELIABILITY trials or MIN_*_RELIABILITY events, L = min_count // 2 per half
+#   panel-level-only features        -> panel split (B): 3 vs 3 panels (participants with
+#       all 6 panels), 2 vs 2 when fewer than 10 participants qualify - as in Phase B
+#       (sdmt_decomposition/phase_b_features.reliability)
+# Spearman-Brown: r_sb = 2r / (1 + r) (Spearman 1910; Brown 1910).
+RELIABILITY_THRESHOLD = 0.75
+RELIABILITY_SUMMARY_FILE = "reliability_summary.csv"
+# Coefficient of variation features (decision Noam 2026-12-01): SD / mean of a feature's
+# single values (trials or events) WITHIN one panel, then the mean over the participant's
+# panels (>= MIN_PANELS_PER_FEATURE). Consistency independent of the level, since SD
+# scales with the mean for durations (MacDonald, Nyberg & Baeckman 2006). Columns are
+# <base>_cv at panel and participant level. A feature whose per-trial values are 0 in more
+# than CV_MAX_ZERO_FRACTION of all trials gets no CV (a mean near 0 makes SD/mean unstable).
+CV_SUFFIX = "_cv"
+CV_MAX_ZERO_FRACTION = 0.5
+CV_MIN_VALUES_PER_PANEL = 3
+CV_TRIAL_FEATURES = ["fixation_counts_per_trial", "symbol_counts_per_trial", "trial_in_search_durations_ms",
+                     "time_in_relevant_fixations_ms", "search_distance_per_trial", "num_of_searches_per_trial",
+                     "dispersions_global_bcea", "revisits_per_trial"]  # revisits: dropped by the zero rule
+# time budget per trial window: value per item = part / n_targets_in_window
+CV_TIME_BUDGET_PARTS = ["encode_pre", "encode_recheck", "encode_post", "search", "rest", "window"]
+# Markov PCs used as features (decision Noam 2026-12-01): digits only (no ENTER/EXIT),
+# normalized by number of transitions - live_board_cache.MARKOV_VARIANTS key.
+MARKOV_FEATURE_VARIANT = "wo_n_transitions"
 TYPICALITY_COVERAGE_PCTL = 20  # keep participants above this percentile of total trials (~top 80%)
 TYPICALITY_SLOPE_COVERAGE_PCT = 80  # % of a panel's own participants that must have reached a trial_idx
                                      # for it to count toward typicality_slope's "last 10" window
@@ -342,6 +390,15 @@ def build_trial_managers(participants, data_path=NOAM_DATA_PATH, annotation_meth
                     # for Stage 1 folders saved before the mask existed.
                     participant.trial_managers[panel].interpolated_t = pipeline_config.load_interpolated_t(
                         annotation_method, participant.group, participant.name, panel, date_str=date_str)
+                    # For the calibration_accuracy_deg/calibration_std features (decision
+                    # 2026-11-29) - same per-event Data Quality parse already used for the
+                    # accuracy exclusion gate, just not thresholded here.
+                    participant.trial_managers[panel].calibration_info = participant_data.matched_data[panel].get(
+                        KEY_CALIBRATION_INFO)
+                    # Real recording length in us (last - first sample, = the raw Tobii panel
+                    # length), for the time-budget partition (decision 2026-11-29).
+                    participant.trial_managers[panel].panel_length_us = float(
+                        annotated_data["t"].max() - annotated_data["t"].min())
                     has_any_data = True
                 except Exception as e:
                     print(f"  Error loading {participant.name} - {panel}: {e}")
@@ -367,6 +424,31 @@ def save_exclusion_log(exclusions, run_dir):
     out_path = os.path.join(tables_dir(run_dir), "exclusion_log.csv")
     pd.DataFrame(exclusions).to_csv(out_path, index=False)
     print(f"Saved {len(exclusions)} exclusion rows to {out_path}")
+
+
+def participant_from_panels(panel_df, value_col, out_mean, out_std=None, std_from=None, n_col=None,
+                            min_panels=MIN_PANELS_PER_FEATURE):
+    """Participant-level value of ONE feature from its panel-level values (decision Noam
+    2026-11-29). Only panels where value_col is not NaN count (so one feature's own
+    exclusions never remove a panel from another feature). out_mean = mean over those
+    panels; out_std = SD across them, or - when std_from is given - the mean over the same
+    panels of that within-panel SD column (keeps the meaning of a per-trial feature's
+    _std: trial-to-trial variability). Both are NaN when fewer than min_panels panels
+    count. n_col (default <out_mean without _mean>_n_panels) = number of panels that
+    counted. Returns one row per participant present in panel_df."""
+    base = out_mean[:-len("_mean")] if out_mean.endswith("_mean") else out_mean
+    n_col = n_col or f"{base}{N_PANELS_SUFFIX}"
+    valid = panel_df[panel_df[value_col].notna()]
+    g = valid.groupby("participant")
+    out = pd.DataFrame({"participant": panel_df["participant"].unique()}).set_index("participant")
+    out[n_col] = g[value_col].size()
+    out[n_col] = out[n_col].fillna(0).astype(int)
+    enough = out[n_col] >= min_panels
+    out[out_mean] = g[value_col].mean().where(enough)
+    if out_std is not None:
+        std = g[std_from].mean() if std_from is not None else g[value_col].std()
+        out[out_std] = std.where(enough)
+    return out.reset_index()
 
 
 # ============================================================
@@ -567,8 +649,10 @@ def merge_symbols_corr_to_mean(df_trials, df_panels, df_participants,
     corr_df = compute_symbols_corr_to_mean(df_trials, df_panels, sd_cutoff=sd_cutoff, min_trials=min_trials)
     df_panels = df_panels.merge(corr_df, on=["participant", "panel"], how="left")
 
-    participant_stats = corr_df.groupby("participant")["symbols_corr_to_mean"].agg(["mean", "std"]).reset_index()
-    participant_stats.columns = ["participant", "symbols_corr_to_mean_mean", "symbols_corr_to_mean_std"]
+    # >= MIN_PANELS_PER_FEATURE panels with a value (score-outlier panels are blank for this
+    # feature only) + symbols_corr_to_mean_n_panels (decision 2026-11-29)
+    participant_stats = participant_from_panels(corr_df, "symbols_corr_to_mean", "symbols_corr_to_mean_mean",
+                                                "symbols_corr_to_mean_std")
     df_participants = df_participants.merge(participant_stats, on="participant", how="left")
 
     n_valid = corr_df["symbols_corr_to_mean"].notna().sum()
@@ -681,7 +765,14 @@ def merge_key_entry_strategy(df_participants, df_keyent):
     if df_keyent is None or df_keyent.empty:
         print("Warning: empty key-entry trial table - keyent_* features not merged.")
         return df_participants
-    return df_participants.merge(kes.build_participant_features(df_keyent), on="participant", how="left")
+    feats = kes.build_participant_features(df_keyent)
+    # The level stays pooled across panels (key_entry_strategy's own spec); only the
+    # >= MIN_PANELS_PER_FEATURE panels rule is applied here (decision Noam 2026-11-29).
+    n = df_keyent.groupby("participant")["panel"].nunique().rename(f"keyent{N_PANELS_SUFFIX}")
+    feats = feats.merge(n.reset_index(), on="participant", how="left")
+    value_cols = [c for c in feats.columns if c.startswith("keyent_") and not c.endswith(N_PANELS_SUFFIX)]
+    feats.loc[feats[f"keyent{N_PANELS_SUFFIX}"].fillna(0) < MIN_PANELS_PER_FEATURE, value_cols] = np.nan
+    return df_participants.merge(feats, on="participant", how="left")
 
 
 def run_key_entry_strategy_analysis(df_participants, run_dir, excluded=EXCLUDED_PARTICIPANTS):
@@ -831,33 +922,45 @@ def compute_whole_panel_dispersion(participants, df_bcea=None):
     contribute, rather than pooling every raw fixation together. Previously pooled raw
     values directly - superseded by this."""
     panel_df = compute_fixation_dispersion_by_panel(participants, df_bcea=df_bcea)
-    stats = panel_df.groupby("participant")["fixation_bcea_mean"].agg(["mean", "std"]).reset_index()
-    stats.columns = ["participant", "fixation_bcea_mean", "fixation_bcea_std"]
-    return stats
+    # >= MIN_PANELS_PER_FEATURE panels with a value + fixation_bcea_n_panels (decision 2026-11-29)
+    return participant_from_panels(panel_df, "fixation_bcea_mean", "fixation_bcea_mean", "fixation_bcea_std")
 
 
 # ============================================================
 # 5. PARTICIPANT TABLE + EXTERNAL MERGES
 # ============================================================
 def build_participant_table(df_trials, df_panels, participants):
-    stats = df_trials.groupby("participant")[TRIAL_FEATURE_ATTRS + ["typicality", "typicality_abs"]].agg(["mean", "std"])
-    stats.columns = [f"{col}_{stat}" for col, stat in stats.columns]
-    stats = stats.rename(columns={"typicality_mean": "mean_typicality", "typicality_abs_mean": "mean_typicality_abs"})
-    stats = stats.reset_index()
+    """Participant level of the trial and panel features (decision Noam 2026-11-29,
+    participant_from_panels): <attr>_mean = mean of the panel means (was: mean of all
+    trials pooled across panels), <attr>_std = mean of the panel's own trial-to-trial SDs
+    (was: SD of the pooled trials), both from >= MIN_PANELS_PER_FEATURE panels with a value.
+    Same for mean_typicality(_abs) and the panel slopes. score stays the mean over all of
+    the participant's valid panels."""
+    parts = [df_panels[["participant"]].drop_duplicates()]
+    for attr in TRIAL_FEATURE_ATTRS:
+        parts.append(participant_from_panels(df_panels, f"{attr}_mean", f"{attr}_mean", f"{attr}_std",
+                                             std_from=f"{attr}_std"))
+    # typicality is trial-level only; its panel means are built here (not new panel features)
+    typ_panels = (df_trials.groupby(["participant", "panel"])[["typicality", "typicality_abs"]]
+                  .agg(["mean", "std"]))
+    typ_panels.columns = [f"{c}_{s}" for c, s in typ_panels.columns]
+    typ_panels = typ_panels.reset_index()
+    parts.append(participant_from_panels(typ_panels, "typicality_mean", "mean_typicality", "typicality_std",
+                                         std_from="typicality_std", n_col=f"typicality{N_PANELS_SUFFIX}"))
+    parts.append(participant_from_panels(typ_panels, "typicality_abs_mean", "mean_typicality_abs",
+                                         "typicality_abs_std", std_from="typicality_abs_std",
+                                         n_col=f"typicality_abs{N_PANELS_SUFFIX}"))
+    for col in ["first5_last5_slope", "typicality_slope", "typicality_abs_slope"]:
+        parts.append(participant_from_panels(df_panels, col, f"{col}_mean"))
+
+    df_participants = parts[0]
+    for p in parts[1:]:
+        df_participants = df_participants.merge(p, on="participant", how="left", validate="1:1")
 
     mean_score = df_panels.groupby("participant")["score"].mean().rename("score").reset_index()
     group_lookup = pd.DataFrame([{"participant": p.name, "group": p.group} for p in participants])
-    slopes = df_panels.groupby("participant")["first5_last5_slope"].mean().rename("first5_last5_slope_mean").reset_index()
-    typicality_slopes = (df_panels.groupby("participant")["typicality_slope"].mean()
-                          .rename("typicality_slope_mean").reset_index())
-    typicality_abs_slopes = (df_panels.groupby("participant")["typicality_abs_slope"].mean()
-                              .rename("typicality_abs_slope_mean").reset_index())
-
-    df_participants = stats.merge(mean_score, on="participant", how="left")
+    df_participants = df_participants.merge(mean_score, on="participant", how="left")
     df_participants = df_participants.merge(group_lookup, on="participant", how="left")
-    df_participants = df_participants.merge(slopes, on="participant", how="left")
-    df_participants = df_participants.merge(typicality_slopes, on="participant", how="left")
-    df_participants = df_participants.merge(typicality_abs_slopes, on="participant", how="left")
     return df_participants
 
 
@@ -948,8 +1051,8 @@ def merge_event_durations(df_participants, df_durations):
     for event_type, feature in EVENT_DURATION_FEATURES.items():
         d = df_durations[df_durations["event_type"] == event_type]
         panel_means = d.groupby(["participant", "panel"])["duration_ms"].mean().reset_index()
-        stats = panel_means.groupby("participant")["duration_ms"].agg(["mean", "std"]).reset_index()
-        stats.columns = ["participant", f"{feature}_mean", f"{feature}_std"]
+        # >= MIN_PANELS_PER_FEATURE panels + <feature>_n_panels (decision 2026-11-29)
+        stats = participant_from_panels(panel_means, "duration_ms", f"{feature}_mean", f"{feature}_std")
         df_participants = df_participants.merge(stats, on="participant", how="left")
     return df_participants
 
@@ -969,7 +1072,15 @@ def run_event_duration_reliability(run_dir, min_events=MIN_PSO_DURATION_RELIABIL
         evaluate_feature_reliability(d, feature, min_events, out_dir, df_participants=df_participants)
 
 
-def merge_pso_duration(df_participants, annotation_method, date_str=None):
+def pso_durations_table_path(run_dir):
+    return os.path.join(tables_dir(run_dir), "pso_durations.csv")
+
+
+def pso_bcea_table_path(run_dir):
+    return os.path.join(tables_dir(run_dir), "pso_bcea_per_block.csv")
+
+
+def merge_pso_duration(df_participants, annotation_method, date_str=None, run_dir=None):
     """PSO duration is computed directly from Stage 1's raw annotated CSVs
     (duration_analysis.py), entirely independent of SDMT trial/search structure.
     Participant-level mean/std is mean-of-panel-means (decision 2026-09-29, for
@@ -982,14 +1093,17 @@ def merge_pso_duration(df_participants, annotation_method, date_str=None):
     if df_pso.empty:
         print("Warning: no PSO duration data found.")
         return df_participants
+    if run_dir is not None:  # raw table saved (decision 2026-12-01): CV + reliability read it
+        os.makedirs(tables_dir(run_dir), exist_ok=True)
+        df_pso.to_csv(pso_durations_table_path(run_dir), index=False)
 
     panel_means = df_pso.groupby(["participant", "panel"])["pso_duration_ms"].mean().reset_index()
-    pso_stats = panel_means.groupby("participant")["pso_duration_ms"].agg(["mean", "std"]).reset_index()
-    pso_stats.columns = ["participant", "pso_duration_ms_mean", "pso_duration_ms_std"]
+    # >= MIN_PANELS_PER_FEATURE panels + pso_duration_ms_n_panels (decision 2026-11-29)
+    pso_stats = participant_from_panels(panel_means, "pso_duration_ms", "pso_duration_ms_mean", "pso_duration_ms_std")
     return df_participants.merge(pso_stats, on="participant", how="left")
 
 
-def merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=None):
+def merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=None, run_dir=None):
     """Panel- AND participant-level PSO BCEA (dispersion of the raw gaze samples
     within each PSO block) in one pass - one population scan, not two (decision
     2026-09-29). Mirrors fixation_bcea's own panel/participant treatment
@@ -1001,6 +1115,9 @@ def merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=None)
     if df_pso_bcea.empty:
         print("Warning: no PSO BCEA data found.")
         return df_panels, df_participants
+    if run_dir is not None:  # raw table saved (decision 2026-12-01): CV + reliability read it
+        os.makedirs(tables_dir(run_dir), exist_ok=True)
+        df_pso_bcea.to_csv(pso_bcea_table_path(run_dir), index=False)
 
     panel_stats = df_pso_bcea.groupby(["participant", "panel"])["pso_bcea"].agg(
         pso_bcea_mean="mean", pso_bcea_std="std"
@@ -1009,11 +1126,376 @@ def merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=None)
 
     # Participant-level is mean-of-panel-means (decision 2026-09-29, for consistency with
     # fixation_bcea/pso_duration/saccade_latency), not pooled across all raw PSO blocks.
-    participant_stats = panel_stats.groupby("participant")["pso_bcea_mean"].agg(["mean", "std"]).reset_index()
-    participant_stats.columns = ["participant", "pso_bcea_mean", "pso_bcea_std"]
+    # >= MIN_PANELS_PER_FEATURE panels + pso_bcea_n_panels (decision 2026-11-29)
+    participant_stats = participant_from_panels(panel_stats, "pso_bcea_mean", "pso_bcea_mean", "pso_bcea_std")
     df_participants = df_participants.merge(participant_stats, on="participant", how="left")
 
     return df_panels, df_participants
+
+
+def time_budget_trials_path(run_dir):
+    return os.path.join(tables_dir(run_dir), "time_budget_trials.csv")
+
+
+def time_budget_panels_path(run_dir):
+    return os.path.join(tables_dir(run_dir), "time_budget_panels.csv")
+
+
+def build_time_budget_tables(participants, df_panels, run_dir):
+    """SDMT time budget (decision Noam 2026-11-29): the gaze-anchored partition
+    (sdmt_decomposition/gaze_time_partition.py) of every panel, run on this run's own
+    TrialManagers (no second gaze load). Saves two tables first, like the other raw tables:
+      time_budget_trials.csv - one row per trial: window, encode_pre / encode_recheck /
+                               encode_post / search / rest (ms), target found or merged
+      time_budget_panels.csv - one row per panel: sums, time_T_* (/ S, for the exact 90/S
+                               decomposition only), time_Ttrial_* (the features),
+                               time_Tcoarse_*, missed_target_pct, excluded_time_partition,
+                               row-alignment QA
+    A panel that fails is logged and skipped (its time-budget features stay NaN)."""
+    from sdmt_decomposition import gaze_time_partition as gtp
+    rows = []
+    for participant in participants:
+        for panel, tm in participant.trial_managers.items():
+            try:
+                rows.append(gtp.partition_trial_manager(tm, participant.name, participant.group, panel,
+                                                        tm.panel_length_us))
+            except Exception as e:
+                print(f"  Time budget failed for {participant.name} - {panel}: {type(e).__name__}: {e}")
+    if not rows:
+        print("Warning: no time-budget rows - time_Ttrial_* not merged.")
+        return None, None
+    trials = pd.concat(rows, ignore_index=True)
+    scores = df_panels[["participant", "panel", "score"]].rename(columns={"score": "S_panel"})
+    panels = gtp.panel_summary(trials, scores)
+    os.makedirs(tables_dir(run_dir), exist_ok=True)
+    trials.to_csv(time_budget_trials_path(run_dir), index=False)
+    panels.to_csv(time_budget_panels_path(run_dir), index=False)
+    ex = panels[panels["excluded_time_partition"]]
+    print(f"Time budget: {len(panels)} panels; {len(ex)} panels / {ex['participant'].nunique()} participants "
+          f"excluded for these features only (> {gtp.MISSED_TARGET_PCT_LIMIT:.0f}% of targets never fixated).")
+    return trials, panels
+
+
+def merge_time_budget(df_panels, df_participants, tb_panels):
+    """time_Ttrial_* at panel level (blank in panels excluded by the time-budget rule - for
+    these features only) and participant level (_mean / _std across panels, >=
+    MIN_PANELS_PER_FEATURE panels, one shared time_Ttrial_n_panels count)."""
+    if tb_panels is None:
+        return df_panels, df_participants
+    vals = tb_panels[["participant", "panel", "excluded_time_partition"] + TIME_BUDGET_FEATURES].copy()
+    vals.loc[vals["excluded_time_partition"], TIME_BUDGET_FEATURES] = np.nan
+    vals = vals.drop(columns="excluded_time_partition")
+    df_panels = df_panels.merge(vals, on=["participant", "panel"], how="left", validate="1:1")
+    for i, f in enumerate(TIME_BUDGET_FEATURES):
+        stats = participant_from_panels(vals, f, f"{f}_mean", f"{f}_std", n_col=f"time_Ttrial{N_PANELS_SUFFIX}")
+        if i:  # all time_Ttrial_* share the same panels - keep one count column
+            stats = stats.drop(columns=f"time_Ttrial{N_PANELS_SUFFIX}")
+        df_participants = df_participants.merge(stats, on="participant", how="left", validate="1:1")
+    return df_panels, df_participants
+
+
+# ============================================================
+# 4b. CV FEATURES, RELIABILITY SUMMARY, HEATMAP EXCLUSIONS (decision Noam 2026-12-01)
+# ============================================================
+def _first_existing(run_dirs, path_fn):
+    """First run_dir (in order) whose path_fn(run_dir) exists - an extension run reads the
+    raw tables of the run it extends."""
+    for d in run_dirs:
+        p = path_fn(d)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _long(df, value_col):
+    out = df[["participant", "panel", value_col]].rename(columns={value_col: "value"})
+    out["panel"] = out["panel"].astype(str)
+    return out.dropna(subset=["value"])
+
+
+def load_event_values(run_dirs):
+    """Per-event raw values (one row per fixation / saccade / PSO / IPI) from the saved
+    raw tables: {base feature: long df (participant, panel, value)}. A table that does not
+    exist is skipped (printed)."""
+    out = {}
+    sources = [
+        (event_durations_table_path, None),
+        (pso_durations_table_path, ("pso_duration_ms", "pso_duration_ms")),
+        (pso_bcea_table_path, ("pso_bcea", "pso_bcea")),
+        (fixation_bcea_table_path, ("fixation_bcea", "fixation_bcea")),
+        (ipi_table_path, ("ipi_ms", "ipi_ms")),
+    ]
+    for path_fn, spec in sources:
+        path = _first_existing(run_dirs, path_fn)
+        if path is None:
+            print(f"  (no {os.path.basename(path_fn(run_dirs[0]))} in {run_dirs} - skipped)")
+            continue
+        df = pd.read_csv(path, dtype={"panel": str})
+        df = df[~df["participant"].isin(EXCLUDED_PARTICIPANTS)]
+        if spec is None:  # event_durations.csv holds fixations and saccades
+            for event_type, feature in EVENT_DURATION_FEATURES.items():
+                out[feature] = _long(df[df["event_type"] == event_type], "duration_ms")
+        else:
+            out[spec[0]] = _long(df, spec[1])
+    return out
+
+
+def load_time_budget_trial_values(trials_csv, panels_csv):
+    """Per-window time-budget values per item (part / n_targets_in_window; merged windows
+    hold > 1 item), panels excluded by the time-budget rule removed - for the CV and the
+    trial-level reliability of time_Ttrial_*. {time_Ttrial_<part>: long df}."""
+    if not (trials_csv and panels_csv and os.path.exists(trials_csv) and os.path.exists(panels_csv)):
+        print("  (no time-budget tables - time_Ttrial_* CV / reliability skipped)")
+        return {}
+    tt = pd.read_csv(trials_csv, dtype={"panel": str})
+    tp = pd.read_csv(panels_csv, dtype={"panel": str})[["participant", "panel", "excluded_time_partition"]]
+    tt = tt.merge(tp, on=["participant", "panel"], how="left", validate="m:1")
+    keep = (~tt["excluded_time_partition"].fillna(True).astype(bool)) & tt["window_ms"].notna() \
+        & (tt["n_targets_in_window"] > 0) & ~tt["participant"].isin(EXCLUDED_PARTICIPANTS)
+    tt = tt[keep]
+    out = {}
+    for part in CV_TIME_BUDGET_PARTS:
+        d = tt[["participant", "panel"]].copy()
+        d["value"] = tt[f"{part}_ms"] / tt["n_targets_in_window"]
+        out[f"time_Ttrial_{part}"] = d.dropna(subset=["value"])
+    return out
+
+
+def trial_values(df_trials):
+    d = df_trials[~df_trials["participant"].isin(EXCLUDED_PARTICIPANTS)]
+    return {f: _long(d, f) for f in TRIAL_FEATURE_ATTRS if f in d.columns}
+
+
+def compute_cv_panel_table(values_by_feature, zero_check=()):
+    """Panel-level CV (SD / mean, ddof=1) per feature. zero_check: features whose per-trial
+    values are checked against CV_MAX_ZERO_FRACTION. Returns (wide panel df with <f>_cv
+    columns, list of (feature, reason) skipped)."""
+    wide, skipped = None, []
+    for feature, d in values_by_feature.items():
+        if feature in zero_check:
+            zero_frac = float((d["value"] == 0).mean())
+            if zero_frac > CV_MAX_ZERO_FRACTION:
+                skipped.append((feature, f"{100 * zero_frac:.0f}% of trial values are 0"))
+                continue
+        stats = d.groupby(["participant", "panel"])["value"].agg(["mean", "std", "count"])
+        ok = (stats["count"] >= CV_MIN_VALUES_PER_PANEL) & (stats["mean"] > 0)
+        cv = (stats["std"] / stats["mean"]).where(ok).rename(f"{feature}{CV_SUFFIX}").reset_index()
+        wide = cv if wide is None else wide.merge(cv, on=["participant", "panel"], how="outer")
+    return wide, skipped
+
+
+def add_cv_features(df_panels, df_participants, df_trials, run_dirs, time_budget_csvs=None, saccade_csv=None):
+    """<base>_cv columns at panel and participant level (participant = mean over panels,
+    >= MIN_PANELS_PER_FEATURE, plus <base>_cv_n_panels). Saccade latency has no panels:
+    its CV is over all of the participant's trials. Returns (df_panels, df_participants,
+    cv_columns)."""
+    tv = trial_values(df_trials)
+    values = {f: tv[f] for f in CV_TRIAL_FEATURES if f in tv}
+    values.update(load_event_values(run_dirs))
+    values.update(load_time_budget_trial_values(*(time_budget_csvs or (None, None))))
+    zero_check = set(CV_TRIAL_FEATURES) | {f"time_Ttrial_{p}" for p in CV_TIME_BUDGET_PARTS}
+    panel_cv, skipped = compute_cv_panel_table(values, zero_check=zero_check)
+    for f, why in skipped:
+        print(f"  CV not computed for {f}: {why} (> {100 * CV_MAX_ZERO_FRACTION:.0f}%)")
+    cv_cols = []
+    if panel_cv is not None:
+        new_cols = [c for c in panel_cv.columns if c.endswith(CV_SUFFIX)]
+        df_panels = df_panels.copy()
+        df_panels["panel"] = df_panels["panel"].astype(str)
+        df_panels = df_panels.drop(columns=[c for c in new_cols if c in df_panels.columns])
+        df_panels = df_panels.merge(panel_cv, on=["participant", "panel"], how="left", validate="1:1")
+        for col in new_cols:
+            stats = participant_from_panels(panel_cv, col, col)
+            df_participants = df_participants.drop(columns=[c for c in stats.columns if c != "participant"
+                                                            and c in df_participants.columns])
+            df_participants = df_participants.merge(stats, on="participant", how="left", validate="1:1")
+            cv_cols.append(col)
+    if saccade_csv and os.path.exists(saccade_csv):
+        lat = pd.read_csv(saccade_csv)
+        g = lat.groupby("participant")["saccade_latency_ms"].agg(["mean", "std", "count"])
+        cv = (g["std"] / g["mean"]).where((g["count"] >= MIN_SACCADE_LATENCY_RELIABILITY) & (g["mean"] > 0))
+        col = f"saccade_latency_ms{CV_SUFFIX}"
+        df_participants = df_participants.drop(columns=[col], errors="ignore").merge(
+            cv.rename(col).reset_index(), on="participant", how="left", validate="1:1")
+        cv_cols.append(col)
+    print(f"CV features added ({len(cv_cols)}): {cv_cols}")
+    return df_panels, df_participants, cv_cols
+
+
+def _spearman_brown(r):
+    return 2 * r / (1 + r)
+
+
+def _split_half_record(df, value_col, min_count, l_size, feature, level, basis):
+    """The pipeline's own split-half (build_reliability_matrix + calculate_reliability,
+    RELIABILITY_REPETITIONS random splits), Spearman-Brown corrected."""
+    if df.empty:
+        return None
+    participants, matrix = build_reliability_matrix(df, value_col, min_count)
+    if participants is None:
+        return None
+    r, _ = calculate_reliability(matrix.astype(float), l_size, RELIABILITY_REPETITIONS, min_count, feature,
+                                 plot=False)
+    return {"feature": feature, "level": level, "basis": basis, "n": len(participants), "r_raw": r,
+            "reliability": _spearman_brown(r)}
+
+
+def compute_reliability_summary(df_trials, df_panels, df_participants, run_dirs, out_dir,
+                                time_budget_csvs=None, saccade_csv=None, markov_panel_csv=None,
+                                seed=20261201):
+    """One reliability value per participant-level feature (decision Noam 2026-12-01, see
+    RELIABILITY_THRESHOLD). A: trial-level features on their trials, per-event features on
+    their events; B: features that only exist per panel (slopes, corr-to-mean, _std,
+    CVs, Markov PCs, score) on their panel values. Saves reliability_summary.csv +
+    reliability_summary.png in out_dir; returns the table."""
+    np.random.seed(seed)  # calculate_reliability draws from np.random's global state
+    rows = []
+    part_cols = set(df_participants.columns)
+    # A - trial level
+    tv = trial_values(df_trials)
+    d_tr = df_trials[~df_trials["participant"].isin(EXCLUDED_PARTICIPANTS)]
+    for extra in ("typicality", "typicality_abs"):
+        if extra in d_tr.columns:
+            tv[extra] = _long(d_tr, extra)
+    tv.update(load_time_budget_trial_values(*(time_budget_csvs or (None, None))))
+    for f, d in tv.items():
+        col = {"typicality": "mean_typicality", "typicality_abs": "mean_typicality_abs"}.get(f, f"{f}_mean")
+        if col in part_cols:
+            half = MIN_TRIALS_RELIABILITY // 2
+            rows.append(_split_half_record(d, "value", MIN_TRIALS_RELIABILITY, half, col, "trial",
+                                           f"A: trials, {half} vs {half}"))
+    # A - per event
+    ev = load_event_values(run_dirs)
+    if saccade_csv and os.path.exists(saccade_csv):
+        lat = pd.read_csv(saccade_csv).rename(columns={"saccade_latency_ms": "value"})
+        ev["saccade_latency_ms"] = lat.loc[~lat["participant"].isin(EXCLUDED_PARTICIPANTS),
+                                           ["participant", "value"]].dropna()
+    for f, d in ev.items():
+        col = f"{f}_mean"
+        if col in part_cols:
+            k = MIN_SACCADE_LATENCY_RELIABILITY if f == "saccade_latency_ms" else MIN_PSO_DURATION_RELIABILITY
+            rows.append(_split_half_record(d, "value", k, k // 2, col, "event", f"A: events, {k // 2} vs {k // 2}"))
+    done = {r["feature"] for r in rows if r is not None}
+    # B - panel level, for whatever has panel values and no A value
+    pan = df_panels[~df_panels["participant"].isin(EXCLUDED_PARTICIPANTS)].copy()
+    pan["panel"] = pan["panel"].astype(str)
+    if markov_panel_csv and os.path.exists(markov_panel_csv):
+        mk = pd.read_csv(markov_panel_csv).rename(columns={"Participant": "participant", "Panel": "panel"})
+        mk["panel"] = mk["panel"].astype(str)
+        pcs = [c for c in ("PC1", "PC2", "PC3") if c in mk.columns]
+        mk = mk[["participant", "panel"] + pcs].rename(columns={c: f"Markov_{c}" for c in pcs})
+        pan = pan.drop(columns=[f"Markov_{c}" for c in pcs], errors="ignore").merge(
+            mk, on=["participant", "panel"], how="left")
+    for c in pan.select_dtypes(include=[np.number]).columns:
+        if c in ID_COLS_PANEL or c.endswith(N_PANELS_SUFFIX):
+            continue
+        col = c if c in part_cols else f"{c}_mean" if f"{c}_mean" in part_cols else None
+        if col is None or col in done:
+            continue
+        d = pan[["participant", c]].dropna()
+        for k, L in ((6, 3), (4, 2)):
+            participants, _ = build_reliability_matrix(d, c, k)
+            if participants is not None and len(participants) >= 10:
+                rows.append(_split_half_record(d, c, k, L, col, "panel", f"B: panels, {L} vs {L}"))
+                break
+        done.add(col)
+    summary = pd.DataFrame([r for r in rows if r is not None])
+    summary["passes"] = summary["reliability"] >= RELIABILITY_THRESHOLD
+    summary["domain"] = summary["feature"].map(lambda f: FEATURE_DOMAIN.get(_domain_base_name(f), "grey"))
+    summary = summary.sort_values(["domain", "reliability"], ascending=[True, False]).reset_index(drop=True)
+    os.makedirs(out_dir, exist_ok=True)
+    summary.to_csv(os.path.join(out_dir, RELIABILITY_SUMMARY_FILE), index=False)
+    plot_reliability_summary(summary, os.path.join(out_dir, "reliability_summary.png"),
+                             demographics=demographics_text(df_participants[~df_participants["participant"]
+                                                                            .isin(EXCLUDED_PARTICIPANTS)]))
+    print(f"Reliability summary: {len(summary)} features, {int(summary['passes'].sum())} >= "
+          f"{RELIABILITY_THRESHOLD} -> {os.path.join(out_dir, RELIABILITY_SUMMARY_FILE)}")
+    return summary
+
+
+def plot_reliability_summary(summary, out_path, demographics=None):
+    """Dot plot: one row per feature (ordered by domain, then value), marker = method
+    (o trial, s event, ^ panel), colour = domain, black edge = passes, dashed line =
+    RELIABILITY_THRESHOLD."""
+    order = [f for d in DOMAIN_ORDER for f in summary.loc[summary["domain"] == d]
+             .sort_values("reliability")["feature"]]
+    s = summary.set_index("feature").loc[order]
+    fig, ax = plt.subplots(figsize=(8, max(4, 0.22 * len(s) + 1.5)))
+    marker = {"trial": "o", "event": "s", "panel": "^"}
+    for i, (_, r) in enumerate(s.iterrows()):
+        ax.scatter(r["reliability"], i, marker=marker[r["level"]], color=DOMAIN_COLORS[r["domain"]],
+                   edgecolor="k" if r["passes"] else "none", s=40, zorder=3)
+    ax.axvline(RELIABILITY_THRESHOLD, color="k", ls="--", lw=1)
+    ax.set_yticks(range(len(s)), [f"{f} (n={int(r['n'])})" for f, r in s.iterrows()], fontsize=7)
+    ax.set_xlim(min(-0.1, s["reliability"].min() - 0.05), 1.0)
+    ax.set_xlabel("split-half reliability, Spearman-Brown corrected")
+    ax.set_title(f"Feature reliability (dashed = {RELIABILITY_THRESHOLD}; o trial split, s event split, "
+                 f"^ panel split; colour = domain)", fontsize=9)
+    ax.grid(True, axis="x", alpha=0.3)
+    annotate_demographics(demographics, on_figure=True)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def reliability_dir(run_dir):
+    return os.path.join(run_dir, "reliability")
+
+
+def load_reliability_summary(run_dir):
+    path = os.path.join(reliability_dir(run_dir), RELIABILITY_SUMMARY_FILE)
+    return pd.read_csv(path) if os.path.exists(path) else None
+
+
+def unreliable_features(summary):
+    """Features whose reliability is known and below RELIABILITY_THRESHOLD. Features with
+    no split-half (tests, demographics, calibration) never count as unreliable."""
+    if summary is None:
+        return set()
+    return set(summary.loc[summary["reliability"] < RELIABILITY_THRESHOLD, "feature"])
+
+
+def latest_heatmap_exclusions_csv(root=None):
+    """The newest live-board export (<Noam_M>/<run>/live_board/exports/
+    heatmap_exclusions_<YYYY_MM_DD_HHMMSS>.csv) across all runs - names sort by time."""
+    import glob
+    root = root or pipeline_config.noam_m_root()
+    paths = glob.glob(os.path.join(root, "*", "live_board", "exports", "heatmap_exclusions_*.csv"))
+    return max(paths, key=os.path.basename) if paths else None
+
+
+def load_heatmap_exclusions(path=None):
+    """(participant, column) cells to blank (decision Noam 2026-12-01): only in the
+    correlation heatmaps / scatters and the feature PCA, only for that column. The board's
+    Markov columns (markov_<variant>_PC<k>) map to Markov_PC<k> when <variant> is
+    MARKOV_FEATURE_VARIANT; other variants are not features here."""
+    path = path or latest_heatmap_exclusions_csv()
+    if path is None:
+        print("No heatmap exclusions export found - nothing blanked.")
+        return None
+    ex = pd.read_csv(path)
+    prefix = f"markov_{MARKOV_FEATURE_VARIANT}_"
+    ex["feature_column"] = ex["column"].map(lambda c: "Markov_" + c[len(prefix):] if c.startswith(prefix)
+                                            else None if c.startswith("markov_") else c)
+    ex = ex.dropna(subset=["feature_column"]).reset_index(drop=True)
+    ex.attrs["source"] = path
+    print(f"Heatmap exclusions: {len(ex)} participant x column cells from {path}")
+    return ex
+
+
+def apply_heatmap_exclusions(df, exclusions):
+    """Returns (df with those cells NaN, the exclusion rows that matched a column of df)."""
+    if exclusions is None or exclusions.empty:
+        return df, pd.DataFrame()
+    df = df.copy()
+    applied = []
+    for _, r in exclusions.iterrows():
+        col = r["feature_column"]
+        mask = df["participant"] == r["participant"]
+        if col in df.columns and mask.any():
+            df.loc[mask, col] = np.nan
+            applied.append(r)
+    return df, pd.DataFrame(applied)
 
 
 def merge_ido_table(df_participants, ido_xlsx=IDO_TABLE_XLSX):
@@ -1299,6 +1781,127 @@ def save_fixation_bcea_table(df_bcea, run_dir):
     return path
 
 
+def _collect_ipi_values(participant):
+    """Inter-press interval (IPI, decision 2026-11-29): like fixation_bcea, a flat list
+    of values PER PANEL pooling across the whole panel regardless of trial boundaries -
+    every consecutive gap between two REAL press confirmations (presses[i].time -
+    presses[i-1].time), in ms. The two synthetic boundary presses (PanelMessages'
+    idx=0 "panel start" and the final "panel end" marker) are dropped first, so neither
+    "time to the first real press" nor "time after the last real press to panel end" is
+    included - only gaps between two actual answer confirmations count."""
+    values_by_panel = {}
+    for panel, tm in participant.trial_managers.items():
+        presses = sorted(tm.presses, key=lambda p: p.idx)
+        real_presses = presses[1:-1] if len(presses) > 2 else []
+        ipis_ms = [(real_presses[i].time - real_presses[i - 1].time) / 1000.0
+                   for i in range(1, len(real_presses))]
+        values_by_panel[panel] = ipis_ms
+    return values_by_panel
+
+
+def build_ipi_table(participants):
+    """Raw, long-format table (one row per inter-press interval) - the basis for both
+    the panel/participant aggregates below and (if needed later) split-half reliability,
+    same shape convention as compiled_latencies.csv / the per-fixation BCEA table."""
+    rows = []
+    for participant in participants:
+        for panel, values in _collect_ipi_values(participant).items():
+            for i, v in enumerate(values):
+                rows.append({"participant": participant.name, "group": participant.group,
+                             "panel": panel, "ipi_order": i, "ipi_ms": v})
+    return pd.DataFrame(rows, columns=["participant", "group", "panel", "ipi_order", "ipi_ms"])
+
+
+def ipi_table_path(run_dir):
+    return os.path.join(non_sdmt_dir(run_dir, "ipi"), "ipi_per_event.csv")
+
+
+def save_ipi_table(df_ipi, run_dir):
+    path = ipi_table_path(run_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    df_ipi.to_csv(path, index=False)
+    print(f"Saved per-event IPI table ({len(df_ipi)} intervals, "
+          f"{df_ipi['participant'].nunique()} participants) -> {path}")
+    return path
+
+
+def compute_ipi_by_panel(participants, df_ipi=None):
+    """Panel-level (participant x panel) IPI - mirrors compute_fixation_dispersion_by_panel.
+    df_ipi: the saved per-event table (build_ipi_table) to aggregate from; None
+    recomputes from the TrialManagers directly."""
+    rows = []
+    for participant in participants:
+        if df_ipi is not None:
+            own = df_ipi[df_ipi["participant"] == participant.name]
+            values_by_panel = {panel: own.loc[own["panel"] == panel, "ipi_ms"].tolist()
+                               for panel in participant.trial_managers}
+        else:
+            values_by_panel = _collect_ipi_values(participant)
+        for panel, values in values_by_panel.items():
+            if values:
+                rows.append({"participant": participant.name, "panel": panel,
+                             "ipi_ms_mean": np.mean(values), "ipi_ms_std": np.std(values, ddof=1)})
+            else:
+                rows.append({"participant": participant.name, "panel": panel,
+                             "ipi_ms_mean": np.nan, "ipi_ms_std": np.nan})
+    return pd.DataFrame(rows)
+
+
+def compute_whole_ipi(participants, df_ipi=None):
+    """Participant-level IPI, mean-of-panel-means (decision 2026-09-29's convention,
+    applied here too) - mirrors compute_whole_panel_dispersion exactly."""
+    panel_df = compute_ipi_by_panel(participants, df_ipi=df_ipi)
+    # >= MIN_PANELS_PER_FEATURE panels with a value + ipi_ms_n_panels (decision 2026-11-29)
+    return participant_from_panels(panel_df, "ipi_ms_mean", "ipi_ms_mean", "ipi_ms_std")
+
+
+def _collect_calibration_values(participant):
+    """calibration_accuracy_deg / calibration_std, per panel (decision 2026-11-29):
+    from that panel's stored calibration_info (participant.trial_managers[panel]
+    .calibration_info, attached in build_trial_managers) - the same per-event Data
+    Quality parse the preprocessing accuracy-exclusion gate already uses
+    (ACCURACY_EXCLUSION_THRESHOLD_DEG), just continuous values rather than a pass/fail
+    threshold. Each metric is the MEAN of the left and right eye's own 'average' value
+    (not the exclusion gate's own "use whichever eye is better" convention - this is a
+    deliberately different, overall-session-quality view). NaN if calibration_info is
+    missing/malformed for that panel, or if neither eye has that metric."""
+    values_by_panel = {}
+    for panel, tm in participant.trial_managers.items():
+        info = getattr(tm, "calibration_info", None)
+        if not info:
+            values_by_panel[panel] = (np.nan, np.nan)
+            continue
+        accs, stds = [], []
+        for eye in ("left", "right"):
+            avg = (info.get(eye) or {}).get("average") or {}
+            if avg.get("acc") is not None:
+                accs.append(avg["acc"])
+            if avg.get("std") is not None:
+                stds.append(avg["std"])
+        values_by_panel[panel] = (np.mean(accs) if accs else np.nan, np.mean(stds) if stds else np.nan)
+    return values_by_panel
+
+
+def compute_calibration_features(participants):
+    """Participant-level only (decision 2026-11-29, no panel-level column): each
+    panel's (left+right)/2 accuracy/std (_collect_calibration_values), averaged again
+    across the participant's own panels - collapses to one number per participant even
+    when a participant's panels span more than one calibration event (different
+    recording days), and is a no-op average when (as is typical) all of a participant's
+    panels share the same single calibration event."""
+    rows = []
+    for participant in participants:
+        panel_values = list(_collect_calibration_values(participant).values())
+        accs = [a for a, s in panel_values if not np.isnan(a)]
+        stds = [s for a, s in panel_values if not np.isnan(s)]
+        rows.append({
+            "participant": participant.name,
+            "calibration_accuracy_deg": np.mean(accs) if accs else np.nan,
+            "calibration_std": np.mean(stds) if stds else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
 def run_fixation_bcea_reliability(run_dir, df_bcea=None, min_trials=MIN_FIXATION_BCEA_RELIABILITY,
                                    df_participants=None):
     """Split-half reliability of individual-fixation BCEA, computed the same way as
@@ -1373,7 +1976,8 @@ def run_pso_duration_reliability(annotation_method, run_dir, date_str=None,
 def _select_feature_columns(df, extra_exclude=()):
     exclude = ID_COLS_PARTICIPANT | set(extra_exclude)
     numeric_cols = df.select_dtypes(include=[np.number]).columns
-    cols = [c for c in numeric_cols if c not in exclude]
+    # <feature>_n_panels columns are bookkeeping (decision 2026-11-29), never features
+    cols = [c for c in numeric_cols if c not in exclude and not c.endswith(N_PANELS_SUFFIX)]
     return [c for c in cols if df[c].dropna().nunique() > 1]  # drop zero-variance columns
 
 
@@ -1594,13 +2198,23 @@ FEATURE_DOMAIN = {
     # brown = motor + memory + information processing
     "fixation_counts_per_trial": "brown",
     "trial_in_search_durations_ms": "brown",
+    "ipi_ms": "brown",
     # grey = other (demographic / composite, not a cognitive-domain feature)
     "Age_Years": "grey",
+    # SDMT time budget (decision 2026-11-29; domains as Phase B, Noam 2026-11-29)
+    "time_Ttrial_encode_pre": "blue",
+    "time_Ttrial_encode_recheck": "purple",
+    "time_Ttrial_encode_post": "purple",
+    "time_Ttrial_search": "brown",
+    "time_Ttrial_window": "brown",
+    "time_Ttrial_rest": "grey",
     "Markov_PC1": "grey",
     "Markov_PC2": "grey",
     "Markov_PC3": "grey",
     "mean_typicality": "grey",
     "mean_typicality_abs": "grey",
+    "calibration_accuracy_deg": "grey",
+    "calibration_std": "grey",
 }
 
 # Dropped from this heatmap entirely (decision 2026-10-29): clinical/demographic
@@ -1640,7 +2254,8 @@ def _domain_base_name(col):
     """Strips the aggregation suffix/prefix so a feature's _std (and mean_typicality /
     typicality_std) variant inherits its base feature's FEATURE_DOMAIN/MEASURE_TYPE
     entry (decision 2026-11-09) instead of falling through to grey/other."""
-    for suffix in ("_mean", "_std"):
+    # _cv (decision 2026-12-01) inherits its base feature's domain/source too
+    for suffix in ("_mean", "_std", CV_SUFFIX):
         if col.endswith(suffix):
             return col[: -len(suffix)]
     return col[len("mean_"):] if col.startswith("mean_") else col
@@ -1855,6 +2470,13 @@ MEASURE_TYPE = {
     "keyent_undershoot_pct": "task_behavior",
     "keyent_overshoot_pct": "task_behavior",
     "keyent_away_pct": "task_behavior",
+    "ipi_ms": "task_behavior",
+    "time_Ttrial_encode_pre": "task_behavior",
+    "time_Ttrial_encode_recheck": "task_behavior",
+    "time_Ttrial_encode_post": "task_behavior",
+    "time_Ttrial_search": "task_behavior",
+    "time_Ttrial_rest": "task_behavior",
+    "time_Ttrial_window": "task_behavior",
     # standardized cognitive/neuropsych tests - external validated scores
     "CCMT_Acc_Combined": "cognitive_test",
     "CFMT_Acc_Combined": "cognitive_test",
@@ -1866,6 +2488,8 @@ MEASURE_TYPE = {
     "Markov_PC3": "other",
     "mean_typicality": "other",
     "mean_typicality_abs": "other",
+    "calibration_accuracy_deg": "other",
+    "calibration_std": "other",
 }
 MEASURE_TYPE_ORDER = ["oculomotor", "task_behavior", "cognitive_test", "other"]
 MEASURE_TYPE_COLORS = {
@@ -2051,9 +2675,21 @@ CORRELATION_FEATURE_SETS = {
 
 
 def run_correlation_heatmaps(df_participants, run_dir, excluded=EXCLUDED_PARTICIPANTS,
-                             subset_names=("all", "MS", "HC"), scatter_only_for=None):
-    """scatter_only_for: passed to plot_significant_scatterplots(only_pairs_with=...)."""
+                             subset_names=("all", "MS", "HC"), scatter_only_for=None, reliability=None,
+                             exclusions=None):
+    """scatter_only_for: passed to plot_significant_scatterplots(only_pairs_with=...).
+    reliability: the reliability summary table - the "reduced" heatmaps keep only features
+    with reliability >= RELIABILITY_THRESHOLD (or none defined: score, tests, demographics),
+    decision Noam 2026-12-01; "full" stays unfiltered as the reference. exclusions:
+    load_heatmap_exclusions() rows - those participant x column cells are blanked for the
+    heatmaps and scatterplots only (pairwise deletion)."""
     base = df_participants[~df_participants["participant"].isin(excluded)].copy()
+    base, applied = apply_heatmap_exclusions(base, exclusions)
+    drop_unreliable = unreliable_features(reliability)
+    os.makedirs(os.path.join(run_dir, "correlations"), exist_ok=True)
+    if not applied.empty:
+        applied.to_csv(os.path.join(run_dir, "correlations", "applied_heatmap_exclusions.csv"), index=False)
+        print(f"Correlations: {len(applied)} cells blanked (source {exclusions.attrs.get('source')})")
     for name in subset_names:
         subset = base[CORRELATION_SUBSETS[name](base)].copy()
         if len(subset) < 5:
@@ -2064,6 +2700,11 @@ def run_correlation_heatmaps(df_participants, run_dir, excluded=EXCLUDED_PARTICI
             out_dir = os.path.join(run_dir, "correlations", name, set_name)
             os.makedirs(out_dir, exist_ok=True)
             features = select(subset)
+            if set_name == "reduced" and drop_unreliable:
+                dropped = [f for f in features if f in drop_unreliable]
+                features = [f for f in features if f not in drop_unreliable]
+                pd.Series(dropped, name=f"dropped: reliability < {RELIABILITY_THRESHOLD}").to_csv(
+                    os.path.join(out_dir, "features_dropped_unreliable.csv"), index=False)
             corr, pval, annot = compute_correlation_matrix(subset, features)
             corr.to_csv(os.path.join(out_dir, "correlation_values.csv"))
             title = f"Feature Correlations ({set_name}) - {name} (N={len(subset)})"
@@ -2396,6 +3037,18 @@ def run_partial_correlations(df_participants, run_dir, excluded=EXCLUDED_PARTICI
 # ============================================================
 # 12. MERGE MARKOV'S PC1-3 SCORES INTO df_participants
 # ============================================================
+def markov_feature_pca_dir(annotation_method, markov_output_base_path=None):
+    """The Markov variant whose PC1-3 are features (decision Noam 2026-12-01): digits only
+    (no ENTER/EXIT, only_1_to_9=True), matrices normalized by number of transitions -
+    <markov>/wo_exit_enter/n_transitions/pca. Was w_exit_enter/n_transitions (2026-11-12)."""
+    from markov_core import AnalysisConfig
+    return AnalysisConfig(
+        with_repeats=False, only_1_to_9=True, use_mean_matrix=True, from_scratch=False,
+        annotation_method=annotation_method, matrix_type="normalized_by_n_transitions",
+        output_base_path=markov_output_base_path or pipeline_config.preliminary_results_dir(annotation_method)
+    ).plot_output_path
+
+
 def merge_markov_pca_scores(df_participants, annotation_method, markov_output_base_path=None, n_components=3,
                             pca_dir=None):
     """Merges Markov's per-participant PC1..PC{n_components} scores (mean-matrix mode -
@@ -2444,9 +3097,10 @@ def compute_exclusion_summary(participants_dict, valid_participants, exclusions)
     (hardcoded/technical/panel_count), so feature analysis contributes its own row to
     the same shared cross-stage table (decision 2026-09-27). participants_dict must be
     the FULL discovered dict (not whitelist-filtered), so a small test run doesn't
-    misreport the untouched rest of the population as "excluded". No equivalent
-    min-panel-count filter exists in feature analysis (unlike Markov's <4-panel
-    exclusion), so n_excluded_panel_count is always 0 here."""
+    misreport the untouched rest of the population as "excluded". Feature analysis has
+    no whole-participant min-panel-count filter (unlike Markov's <4-panel exclusion): its
+    minimum (MIN_PANELS_PER_FEATURE, decision 2026-11-29) is applied per feature, blanking
+    only that feature, so n_excluded_panel_count is always 0 here."""
     from exclusion_policy import load_manually_excluded_participants, DEFAULT_TOBII_SUCKS_XLSX
 
     manual = load_manually_excluded_participants()
@@ -2563,6 +3217,18 @@ def main(annotation_method="threshold_based", date_str=None, run_dir=None, marko
         dispersion_df = compute_whole_panel_dispersion(participants, df_bcea=df_bcea)
         df_participants = df_participants.merge(dispersion_df, on="participant", how="left")
 
+        # IPI (decision 2026-11-29): same raw-table-first pattern as fixation BCEA above.
+        df_ipi = build_ipi_table(participants)
+        save_ipi_table(df_ipi, run_dir)
+        panel_ipi_df = compute_ipi_by_panel(participants, df_ipi=df_ipi)
+        df_panels = df_panels.merge(panel_ipi_df, on=["participant", "panel"], how="left")
+        whole_ipi_df = compute_whole_ipi(participants, df_ipi=df_ipi)
+        df_participants = df_participants.merge(whole_ipi_df, on="participant", how="left")
+
+        # Calibration accuracy/std (decision 2026-11-29): participant-level only.
+        df_participants = df_participants.merge(compute_calibration_features(participants),
+                                                  on="participant", how="left")
+
         # Key-entry strategy (decision 2026-11-11): trial table saved first, participant
         # features derived from it - computed fresh from this run's TrialManagers.
         df_keyent = build_and_save_key_entry_table(participants, run_dir)
@@ -2573,30 +3239,39 @@ def main(annotation_method="threshold_based", date_str=None, run_dir=None, marko
         # (Per-run recomputation: saccade_latency_analysis.main(run_dir=run_dir, ...).)
         saccade_csv = copy_saccade_latency_table(run_dir)
         df_participants = merge_saccade_latency(df_participants, saccade_csv)
-        df_participants = merge_pso_duration(df_participants, annotation_method, date_str=date_str)
+        df_participants = merge_pso_duration(df_participants, annotation_method, date_str=date_str, run_dir=run_dir)
         df_durations = build_and_save_event_durations(annotation_method, run_dir, date_str=date_str)
         df_participants = merge_event_durations(df_participants, df_durations)
-        df_panels, df_participants = merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=date_str)
+        df_panels, df_participants = merge_pso_bcea(df_panels, df_participants, annotation_method, date_str=date_str,
+                                                    run_dir=run_dir)
         df_panels, df_participants = merge_symbols_corr_to_mean(df_trials, df_panels, df_participants)
+        # SDMT time budget (decision 2026-11-29): raw tables saved first, features derived.
+        _, tb_panels = build_time_budget_tables(participants, df_panels, run_dir)
+        df_panels, df_participants = merge_time_budget(df_panels, df_participants, tb_panels)
+        # CV features (decision Noam 2026-12-01): from the raw tables saved above.
+        df_panels, df_participants, _ = add_cv_features(
+            df_panels, df_participants, df_trials, [run_dir],
+            time_budget_csvs=(time_budget_trials_path(run_dir), time_budget_panels_path(run_dir)),
+            saccade_csv=saccade_csv)
         df_participants = merge_ido_table(df_participants)
         copy_demographics_table(run_dir)
         df_participants = add_encoded_demographics(df_participants)
-        # Markov_PC1-3 come from the n-transitions-normalized matrices (decision
-        # 2026-11-12), not the row-conditional-probability ones - each cell =
-        # count(A->B) / all transitions in the panel, rather than P(B|A).
-        from markov_core import AnalysisConfig
-        markov_pca_dir = AnalysisConfig(
-            with_repeats=False, only_1_to_9=False, use_mean_matrix=True, from_scratch=False,
-            annotation_method=annotation_method, matrix_type="normalized_by_n_transitions",
-            output_base_path=markov_output_base_path or pipeline_config.preliminary_results_dir(annotation_method)
-        ).plot_output_path  # <markov>/w_exit_enter/n_transitions/pca
-        df_participants = merge_markov_pca_scores(df_participants, annotation_method, pca_dir=markov_pca_dir)
+        df_participants = merge_markov_pca_scores(
+            df_participants, annotation_method,
+            pca_dir=markov_feature_pca_dir(annotation_method, markov_output_base_path))
 
         save_tables(df_trials, df_panels, df_participants, run_dir)
     else:
         df_trials, df_panels, df_participants = load_tables(run_dir)
 
+    markov_panel_csv = os.path.join(markov_feature_pca_dir(annotation_method, markov_output_base_path),
+                                    "panel_projection", "panel_projection_scores.csv")
+    reliability = load_reliability_summary(run_dir)
     if RUN_RELIABILITY:
+        reliability = compute_reliability_summary(
+            df_trials, df_panels, df_participants, [run_dir], reliability_dir(run_dir),
+            time_budget_csvs=(time_budget_trials_path(run_dir), time_budget_panels_path(run_dir)),
+            saccade_csv=saccade_latency_csv_path(run_dir), markov_panel_csv=markov_panel_csv)
         run_trial_reliability(df_trials, run_dir, df_participants=df_participants)
         run_panel_reliability(df_panels, run_dir, df_participants=df_participants)
         run_saccade_latency_reliability(run_dir, df_participants=df_participants)
@@ -2606,7 +3281,9 @@ def main(annotation_method="threshold_based", date_str=None, run_dir=None, marko
     if RUN_CORRELATIONS:
         # correlations/<all|MS|HC>/<reduced|full>/heatmap_by_<domain|source|cluster>.png -
         # the live board's three orderings (decision 2026-11-12; importance ordering off).
-        run_correlation_heatmaps(df_participants, run_dir)
+        # reduced set: reliable features only; heatmap exclusions blanked (decision 2026-12-01)
+        run_correlation_heatmaps(df_participants, run_dir, reliability=reliability,
+                                 exclusions=load_heatmap_exclusions())
     if RUN_GROUP_COMPARISON:
         run_group_comparison(df_participants, run_dir)
         # Dedicated boxplot+t-test for the 3 "signal-level" features (decision
@@ -2640,7 +3317,14 @@ def main(annotation_method="threshold_based", date_str=None, run_dir=None, marko
         symbol_count_stability.main(tables_dir=tables_dir(run_dir),
                                     out_dir=sibling_analysis_dir(run_dir, "symbol_count_over_panels"))
     if RUN_PCA:
-        run_pca_pareto(df_participants, run_dir)
+        # Feature PCA, 3 versions (decision Noam 2026-12-01) - replaces run_pca_pareto. The
+        # feature selection saved from the live board of this run (if any) overrides the
+        # default redundancy drop.
+        import feature_pca
+        board_root = os.path.join(os.path.dirname(os.path.dirname(os.path.normpath(run_dir))), "live_board")
+        feature_pca.run_feature_pca(df_participants, os.path.join(run_dir, "PCA"), reliability=reliability,
+                                    exclusions=load_heatmap_exclusions(),
+                                    sel_path=feature_pca.selection_path(board_root))
     if RUN_PARTIAL_CORR:
         run_partial_correlations(df_participants, run_dir)
 

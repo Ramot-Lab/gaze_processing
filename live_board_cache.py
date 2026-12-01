@@ -45,10 +45,35 @@ NOAM_M = pc.noam_m_root()
 RUN_ROOT = os.environ.get("LIVE_BOARD_RUN_ROOT") or pc.latest_date_root()
 RESULTS_ROOT = os.path.join(RUN_ROOT, "analysis_results")
 FEATURE_RUN_DIR = os.path.join(RESULTS_ROOT, "features")
-FEATURE_TABLES_DIR = fp.tables_dir(FEATURE_RUN_DIR)
+
+
+def _latest_extension(features_dir):
+    """Newest features/extended_<DD_MM_YY>/ (extend_feature_run.py, decision 2026-12-01) with
+    its own participant table - the run's tables plus what was added to it later."""
+    import glob
+    found = [d for d in glob.glob(os.path.join(features_dir, "extended_*"))
+             if os.path.exists(os.path.join(fp.tables_dir(d), "participant_features.csv"))]
+    newest = max(found, key=lambda d: pd.to_datetime(os.path.basename(d)[len("extended_"):], format="%d_%m_%y"),
+                 default=None)
+    # A full rerun into the same date folder rewrites the run's own tables after the
+    # extension was made - then the run is current and the extension is stale.
+    own = os.path.join(fp.tables_dir(features_dir), "participant_features.csv")
+    if newest and os.path.exists(own) and os.path.getmtime(own) > os.path.getmtime(
+            os.path.join(fp.tables_dir(newest), "participant_features.csv")):
+        return None
+    return newest
+
+
+# Tables / reliability summary / PCA outputs the board shows: the newest extension of the
+# run if there is one, else the run itself. Raw per-event tables stay in FEATURE_RUN_DIR.
+FEATURE_ANALYSIS_DIR = _latest_extension(FEATURE_RUN_DIR) or FEATURE_RUN_DIR
+FEATURE_TABLES_DIR = fp.tables_dir(FEATURE_ANALYSIS_DIR)
+RELIABILITY_SUMMARY_CSV = os.path.join(fp.reliability_dir(FEATURE_ANALYSIS_DIR), fp.RELIABILITY_SUMMARY_FILE)
 BOARD_ROOT = os.path.join(RUN_ROOT, "live_board")  # the board's files live with its run
 CACHE_DIR = os.path.join(BOARD_ROOT, "cache")
 EXPORT_DIR = os.path.join(BOARD_ROOT, "exports")
+# feature-PCA selection saved from the board, read by the pipeline (feature_pca.SELECTION_FILE)
+PCA_SELECTION_JSON = os.path.join(BOARD_ROOT, "feature_pca_selection.json")
 PARTICIPANT_FEATURES_CSV = os.path.join(FEATURE_TABLES_DIR, "participant_features.csv")
 TRIAL_FEATURES_CSV = os.path.join(FEATURE_TABLES_DIR, "trial_features.csv")
 PANEL_FEATURES_CSV = os.path.join(FEATURE_TABLES_DIR, "panel_features.csv")
@@ -150,7 +175,9 @@ def build_panel_level():
     feats = [c for c in df.select_dtypes(include=[np.number]).columns if c not in exclude]
     # Panel column -> participant-table column it aggregates into (participant-level
     # values are the mean over panels; slope/corr_to_mean carry a _mean suffix there).
-    rename = {"first5_last5_slope": "first5_last5_slope_mean", "symbols_corr_to_mean": "symbols_corr_to_mean_mean"}
+    rename = {"first5_last5_slope": "first5_last5_slope_mean", "symbols_corr_to_mean": "symbols_corr_to_mean_mean",
+              # time budget (decision 2026-11-29): panel time_Ttrial_<part> -> participant time_Ttrial_<part>_mean
+              **{f: f"{f}_mean" for f in fp.TIME_BUDGET_FEATURES}}
     _write("panel", [_reliability_record(df, f, fp.MIN_PANELS_RELIABILITY, "panel", PANEL_FEATURES_CSV,
                                          rename.get(f, f)) for f in feats])
 

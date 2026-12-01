@@ -4,7 +4,7 @@ self-contained HTML report (figures as base64 PNG, inline CSS, no external depen
 
 Inputs (nothing existing is recomputed):
   gaze_partition/panel_time_partition.csv   (sdmt_decomposition/gaze_time_partition.py)
-  gaze_partition/excluded_panel_heatmaps/   (same run)
+  gaze_partition/inspection/encode_map_old_vs_new_*.png (inspect_partition_panels.py)
   12_11_26 features/csvs: participant_features.csv, panel_features.csv, trial_features.csv
   test_sample_level_time_budget/            (5-panel sample-level check)
 
@@ -15,9 +15,10 @@ Three ways of expressing the same time (decision Noam 2026-11-17):
   3. coarse        time_Tcoarse_*     = whole-panel fixation time in dictionary ROIs / in
                                          any text symbol ROI, / S_panel (no trial segmentation)
 
-Panels with > 20% of their length outside the analysed windows are excluded from these
-features only (decision Noam 2026-11-17, option a); participant values are the mean of
-the remaining panels.
+Panels in which more than 30% of the analysed targets were never fixated inside their box are
+excluded from these features only (decision Noam 2026-11-29, option d; it replaced the
+2026-11-17 rule "> 20% of the panel outside the analysed windows", which also excluded long
+recordings). Participant values are the mean of the remaining panels.
 
 Methods cited: Bland & Altman (1986) agreement; Spearman (1910) / Brown (1910) split-half
 correction; Nunnally & Bernstein (1994) reliability thresholds; Aitchison (1986) for why
@@ -56,7 +57,12 @@ from feature_pipeline import (calculate_reliability, build_reliability_matrix,  
 GROUP = "group"
 GROUP_ORDER = ["HC", "MS"]
 RANDOM_SEED = 20261117
-EXCLUDE_EDGE_PCT = 20.0
+from sdmt_decomposition.gaze_time_partition import MISSED_TARGET_PCT_LIMIT  # noqa: E402  (single source of the rule)
+from markov_loader import MIN_PANELS_FOR_MARKOV  # noqa: E402
+# Noam 2026-11-29: a participant with fewer than 4 usable panels (after the time-budget panel
+# exclusion) is out of the time-budget analysis entirely - the same minimum the Markov analysis
+# uses (markov_loader.MIN_PANELS_FOR_MARKOV).
+MIN_PANELS_PARTICIPANT = MIN_PANELS_FOR_MARKOV
 ROOT = os.path.join(pipeline_config.noam_m_root(), "12_11_26")
 CSV_DIR = os.path.join(ROOT, "analysis_results", "features", "csvs")
 BASE = os.path.join(ROOT, "analysis_results", "sdmt_decomposition_16_11_26")
@@ -148,7 +154,7 @@ def exclusion_reason(r):
         reasons.append(f"{r['offscreen_pct']:.0f}% of fixation time fell outside the panel")
     if not reasons:
         reasons.append("the target symbols were often not fixated inside their boxes; gaze row alignment "
-                       "looked normal, so the exact cause is unclear - see heatmap")
+                       "looked normal, so the exact cause is unclear - see the encode map")
     return "; ".join(reasons)
 
 
@@ -321,16 +327,18 @@ def main():
     diag_path = os.path.join(PART_DIR, "bad_panel_diagnosis", "bad_panel_gaze_location.csv")
     diag = pd.read_csv(diag_path, dtype={"panel": str})[["participant", "panel", "offscreen_pct", "text_in_roi_pct"]] \
         if os.path.exists(diag_path) else pd.DataFrame(columns=["participant", "panel", "offscreen_pct", "text_in_roi_pct"])
-    excl = panel[panel["edge_pct_of_panel"] > EXCLUDE_EDGE_PCT].merge(diag, on=["participant", "panel"], how="left")
+    excl = panel[panel["excluded_time_partition"]].merge(diag, on=["participant", "panel"], how="left")
     excl["reason"] = excl.apply(exclusion_reason, axis=1)
     excl = excl.sort_values(["participant", "panel"])
-    excl_table = excl[["participant", GROUP, "panel", "edge_pct_of_panel", "n_absorbed", "n_trials",
+    excl_table = excl[["participant", GROUP, "panel", "missed_target_pct", "n_absorbed", "n_trials",
                        "rowcheck_pct_on_expected_row", "rowcheck_median_offset", "reason"]].rename(columns={
-        "edge_pct_of_panel": "% of panel outside analysed trials", "n_absorbed": "targets never fixated",
+        "missed_target_pct": "% of targets never fixated", "n_absorbed": "targets never fixated",
         "n_trials": "trials", "rowcheck_pct_on_expected_row": "% text fixations on answered row",
         "rowcheck_median_offset": "median row offset"})
     save_table(excl_table, "excluded_panels.csv")
-    panel_in = panel[panel["edge_pct_of_panel"] <= EXCLUDE_EDGE_PCT].copy()
+    panel_in = panel[~panel["excluded_time_partition"]].copy()
+    n_usable = panel_in.groupby("participant")["panel"].transform("size")
+    panel_in = panel_in[n_usable >= MIN_PANELS_PARTICIPANT].copy()
     panel_in["time_T_edge"] = panel_in["edge_ms_total"] / panel_in["S_panel"]
 
     # ---- participant level (mean of included panels)
@@ -397,8 +405,8 @@ def main():
     }
     figs["oldnew"], oldnew = fig_old_vs_new(panel_in, old_panel, part_df)
     test_csv = os.path.join(BASE, "test_sample_level_time_budget", "sample_level_time_budget.csv")
-    heat_dir = os.path.join(PART_DIR, "excluded_panel_heatmaps")
-    heatmaps = [(r.participant, r.panel, os.path.join(heat_dir, f"heatmap_{r.participant}_{r.panel}.png"))
+    map_dir = os.path.join(PART_DIR, "inspection")
+    heatmaps = [(r.participant, r.panel, os.path.join(map_dir, f"encode_map_old_vs_new_{r.participant}_{r.panel}.png"))
                 for r in excl.itertuples()]
 
     coarse_desc = pd.DataFrame([{"measure": f, **{g: med_iqr(part_df.loc[part_df[GROUP] == g, f]) for g in GROUP_ORDER}}
@@ -468,6 +476,17 @@ def write_html(panel, panel_in, part_df, excl, excl_table, desc, coarse_desc, ba
                      "buffer %", "in any symbol box %"]
         test_html = table_html(t)
 
+    n_all = panel.groupby("participant").size()
+    n_kept = panel[~panel["excluded_time_partition"]].groupby("participant").size().reindex(n_all.index, fill_value=0)
+    m = MIN_PANELS_PARTICIPANT
+    short = sorted(n_all[n_all < m].index)
+    pushed = sorted(n_kept[(n_kept < m) & (n_all >= m)].index)
+    lost_html = (f"<b>Participant rule:</b> a participant needs at least {m} usable panels, the same minimum as the "
+                 f"Markov analysis; otherwise the participant is out of the time-budget analysis entirely (all other "
+                 f"features are unaffected). {len(short)} participants recorded fewer than {m} panels to begin with. "
+                 f"<b>{len(pushed)} more dropped below {m} because of this panel exclusion</b> (usable / recorded): "
+                 + escape(", ".join(f"{p} ({n_kept[p]}/{n_all[p]})" for p in pushed))
+                 + f". The time-budget analysis therefore has <b>N = {n}</b> participants ({n_hc} HC, {n_ms} pwMS).")
     rel_tab = rel[(rel["group"] == "pooled") & rel["feature"].isin(FEATURES)].pivot_table(
         index="feature", columns="panels_per_half", values="spearman_brown").reindex(FEATURES).reset_index()
     rel_tab.columns = ["feature", "r_SB, 2 vs 2 panels", "r_SB, 3 vs 3 panels"]
@@ -541,7 +560,7 @@ Whole-panel fixation time in the dictionary ROIs and in any text symbol ROI.</td
 <td><code>time_Tcoarse_*</code>, section 4</td></tr>
 <tr><td><span class="tag new">NEW – QA</span></td><td>same run + <code>diagnose_bad_partition_panels.py</code></td>
 <td>same as NEW</td><td>Row of each text fixation vs the row of the symbol being answered (from the presses)</td>
-<td>Exclusion reasons, heatmaps (section 5)</td></tr>
+<td>Exclusion reasons, encode maps (section 5)</td></tr>
 <tr><td><span class="tag other">SCORES / LENGTH</span></td><td><code>12_11_26/behavior_scores/all_scores.csv</code>;
 panel length = last − first sample of the annotated CSV (identical to the raw Tobii panel length)</td>
 <td>–</td><td>–</td><td>S<sub>panel</sub>, 90/S, % of panel</td></tr>
@@ -608,10 +627,20 @@ included.</td></tr></table>
 <p class="ref">Coarse measures, median (IQR) ms per item.</p>
 
 <h2>5. Excluded panels <span class="tag new">NEW – QA</span></h2>
-<p><b>Rule (decided 2026-11-17).</b> A panel is excluded from the time-budget features when more than
-{EXCLUDE_EDGE_PCT:.0f}% of its length falls outside the analysed trial windows. In a normal panel this is about 5%,
-which is just the four edge trials. The participant keeps all other panels and all other features.</p>
-<p><b>Result.</b> {len(excl)} panels from {excl['participant'].nunique()} participants were excluded:</p>
+<p><b>Rule (decided 2026-11-29).</b> A panel is excluded from the time-budget features when more than
+{MISSED_TARGET_PCT_LIMIT:.0f}% of its analysed targets were never fixated inside their box. In a normal panel the
+median is about 5% (targets read from the neighbouring symbol, whose time stays inside the previous target's
+window, so no time is lost). Above 30%, the trial windows no longer follow the targets and the split into parts
+cannot be trusted. The participant keeps all other panels and all other features.</p>
+<p><b>Why the rule changed.</b> The first rule (2026-11-17) excluded a panel when more than 20% of its length fell
+outside the analysed trials. It also excluded long recordings with normal gaze: DD328/0 and BL238/i1 are ~112 s
+recordings with ~22 s after the last trial. The new rule looks at the gaze only. Across all panels, the share of
+missed targets rises steadily as row alignment drops (median 4% when more than 90% of text fixations are on the
+answered row, 45% when 50% or fewer are).</p>
+<p><b>Result.</b> {len(excl)} panels from {excl['participant'].nunique()} participants were excluded
+({(excl[GROUP] == 'HC').sum()} HC panels from {excl.loc[excl[GROUP] == 'HC', 'participant'].nunique()} participants,
+{(excl[GROUP] == 'MS').sum()} pwMS panels from {excl.loc[excl[GROUP] == 'MS', 'participant'].nunique()} participants).
+{lost_html}</p>
 {table_html(excl_table)}
 <p><b>Interpretation in plain words.</b> These panels passed preprocessing because their calibration accuracy,
 missing data and saccade fraction were acceptable, and their gaze did reach both the dictionary and the text.
@@ -621,8 +650,14 @@ answers for the first ~19 s and then stayed about one row above the symbol being
 This is vertical drift of the text-area gaze. The existing correction only shifts the dictionary area.
 <b>The old features of these panels are affected as well</b>: in most of them, the old encode was 0 in 50–94% of
 trials, against a median of 6% across all panels. A pipeline-wide QA flag for this (follow-up b) is pending.</p>
-<p>Heatmaps of all gaze samples of each excluded panel over the panel image (log density; red boxes = ROIs).
-Gaze that clusters between rows, or is shifted by a whole row relative to the symbols, shows the drift directly:</p>
+<p><b>Why no heatmaps.</b> A heatmap of all gaze samples looks normal for these panels: the gaze is on the
+text and nothing is off-screen. A shift of one whole row still looks like ordinary reading, because the rows are
+evenly spaced. The drift shows only when each fixation is compared with the symbol being answered, which is what the
+encode maps below do.</p>
+<p><b>Encode maps of each excluded panel.</b> Left: the old relevant fixations. Right: the new encode fixations.
+One colour = one target (its frame and its fixations). Circle = encode before the search, square = re-check between
+searches, triangle = after the last search. A dashed black frame = a target that was never fixated inside its box.
+In a drifted panel the dashed frames pile up and the fixations sit in the row above or below:</p>
 <div class="grid">{heat_html}</div>
 
 <h2>6. Results</h2>
@@ -684,9 +719,9 @@ target-to-target span.</p>
 <code>provenance.json</code>. The canonical feature tables are not modified.</p>
 
 <h2>8. Open items</h2><ul>
-<li><b>Row alignment in panels that were kept:</b> {int(((panel['edge_pct_of_panel'] <= EXCLUDE_EDGE_PCT) & ((panel['rowcheck_median_offset_second_half'].abs() >= 1) | (panel['rowcheck_pct_on_expected_row'] < 60))).sum())}
-panels passed the 20% rule but have fewer than 60% of text fixations on the answered row, or a one-row offset in the
-second half (normal panels: median {panel.loc[panel['edge_pct_of_panel'] <= EXCLUDE_EDGE_PCT, 'rowcheck_pct_on_expected_row'].median():.0f}%).
+<li><b>Row alignment in panels that were kept:</b> {int((~panel['excluded_time_partition'] & ((panel['rowcheck_median_offset_second_half'].abs() >= 1) | (panel['rowcheck_pct_on_expected_row'] < 60))).sum())}
+panels passed the exclusion rule but have fewer than 60% of text fixations on the answered row, or a one-row offset in the
+second half (normal panels: median {panel.loc[~panel['excluded_time_partition'], 'rowcheck_pct_on_expected_row'].median():.0f}%).
 Their encode values may be biased. They are listed in <code>gaze_partition/panel_time_partition.csv</code>
 (<code>rowcheck_*</code> columns) and belong to follow-up (b).</li>
 <li>Follow-up (b): a pipeline-wide QA flag for text-area gaze drift, based on the row-alignment check. It also affects

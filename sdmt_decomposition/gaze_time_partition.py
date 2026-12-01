@@ -62,7 +62,10 @@ ROI_OFFSET = 18          # TrialManager: symbol_index = press.idx + 18
 US_PER_MS = 1000.0
 N_WORKERS = 4
 NEIGHBOURHOOD = 2     # targets r-2..r+2 count as task-relevant for boundary decisions
-EXCLUDE_EDGE_PCT = 20.0  # Noam 2026-11-17: panel excluded from time-partition features above this % outside windows
+# Noam 2026-11-29 (option d, replaces the 2026-11-17 rule "> 20 % of panel outside windows", which also
+# excluded long recordings): a panel is excluded from the time-partition features when more than this %
+# of its analysed targets were never fixated inside their box (absorbed into the previous window).
+MISSED_TARGET_PCT_LIMIT = 30.0
 MAX_MERGE = 10        # a window may absorb at most this many unfixated targets
 TEST_PANELS = [("GR946", "l3"), ("ZA720", "0"), ("GR946", "0"), ("AG562", "a3"), ("GM552", "a5")]
 
@@ -168,7 +171,14 @@ def partition_panel(mgr, pid, group, panel):
     folder_group = "pwMS" if group == "MS" else group
     ann = pipeline_config.load_annotated_csv(METHOD, folder_group, pid, panel, date_str=ANNOT_DATE, corrected=True)
     tm = TrialManager(mgr, panel, annotated_data=ann, annotation_method=METHOD)
-    panel_len = float(ann["t"].max() - ann["t"].min())
+    return partition_trial_manager(tm, pid, group, panel, float(ann["t"].max() - ann["t"].min()))
+
+
+def partition_trial_manager(tm, pid, group, panel, panel_len):
+    """The partition of one panel from an already-built TrialManager (panel_len = real
+    recording length in us, last - first sample). Used by partition_panel above and by
+    feature_pipeline.build_time_budget_tables (decision Noam 2026-11-29), which already
+    holds the TrialManagers and must not load the gaze a second time."""
     eps = build_episodes(tm)
 
     presses = tm.presses
@@ -211,9 +221,6 @@ def partition_panel(mgr, pid, group, panel):
     for k, v in {**coarse_fixation_time(tm), **row_alignment(tm)}.items():
         trials[k] = v
 
-    window_sum = trials["window_ms"].sum() if "window_ms" in trials else 0.0
-    if 100 * (1 - window_sum / (panel_len / US_PER_MS)) > EXCLUDE_EDGE_PCT:
-        save_gaze_heatmap(tm, ann, pid, group, panel)
     return trials
 
 
@@ -332,7 +339,8 @@ def panel_summary(trials, scores):
     s["time_T_item"] = 90000.0 / s["S_panel"]
     s["time_T_window"] = s["window_ms"] / s["S_panel"]
     s["edge_pct_of_panel"] = 100 * s["edge_time_ms"] / s["panel_length_ms"]
-    s["excluded_time_partition"] = s["edge_pct_of_panel"] > EXCLUDE_EDGE_PCT
+    s["missed_target_pct"] = 100 * s["n_absorbed"] / s["n_trials"]
+    s["excluded_time_partition"] = s["missed_target_pct"] > MISSED_TARGET_PCT_LIMIT
     # items whose time lies inside the analysed windows (a merged window holds >1 item)
     s["n_items_in_windows"] = t.groupby(["participant", "group", "panel"])["n_targets_in_window"].sum().reindex(
         pd.MultiIndex.from_frame(s[["participant", "group", "panel"]])).to_numpy()
@@ -376,14 +384,23 @@ def _process_participant(pid, group, panel_list):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="5 test panels only, written to gaze_partition_test/")
+    ap.add_argument("--resummarise", action="store_true",
+                    help="rebuild panel_time_partition.csv from the saved trial_time_partition.csv (no gaze run)")
     args = ap.parse_args()
     # separate output folders so a test run can never overwrite the full run
     out_dir = os.path.join(BASE_OUT, "gaze_partition_test" if args.test else "gaze_partition")
     os.makedirs(out_dir, exist_ok=True)
 
-    panels = load_panel_list(args.test)
     scores = pd.read_csv(os.path.join(ROOT, "behavior_scores", "all_scores.csv"), dtype={"Panel": str}).rename(
         columns={"Participant": "participant", "Panel": "panel", "SDMT_Score": "S_panel"})[["participant", "panel", "S_panel"]]
+    if args.resummarise:
+        trials = pd.read_csv(os.path.join(out_dir, "trial_time_partition.csv"), dtype={"panel": str})
+        summary = panel_summary(trials, scores)
+        summary.to_csv(os.path.join(out_dir, "panel_time_partition.csv"), index=False)
+        ex = summary[summary["excluded_time_partition"]]
+        print(f"re-summarised {len(summary)} panels; excluded {len(ex)} panels / {ex.participant.nunique()} participants")
+        return
+    panels = load_panel_list(args.test)
 
     jobs = {(r.participant, r.group): [] for r in panels.itertuples()}
     for r in panels.itertuples():

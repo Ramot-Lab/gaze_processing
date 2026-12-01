@@ -38,8 +38,9 @@ from statsmodels.stats.multitest import multipletests
 import feature_pipeline as fp
 from plot_mean_vs_sd import find_mean_sd_pairs
 import live_board_markov
+import feature_pca
 from live_board_cache import (PARTICIPANT_FEATURES_CSV, CACHE_DIR, SYMBOL_COUNT_STABILITY_DIR, FEATURE_TABLES_DIR,
-                              EXPORT_DIR, reliability_cache_path)
+                              EXPORT_DIR, reliability_cache_path, RELIABILITY_SUMMARY_CSV, PCA_SELECTION_JSON)
 
 GROUP_COLORS = {"HC": "#1f77b4", "MS": "#ff7f0e", "pwMS": "#ff7f0e"}  # repo convention (tab:blue/tab:orange)
 OUTLIER_COLOR = "#d62728"
@@ -52,11 +53,12 @@ SCORE_KEY = "score"
 # ============================================================
 MARKOV_PCS = ("PC1", "PC2", "PC3")
 MARKOV_VARIANTS = live_board_markov.MARKOV_VARIANTS
-AVAILABLE_VARIANTS = live_board_markov.AVAILABLE_VARIANTS
-# PC1-3 of every Markov variant the run has, as their own heatmap columns (decision
-# 2026-11-12) - col -> (variant, pc).
+# Feature part of the board: only the digits-only, n-transitions-normalized Markov PCs
+# (decision Noam 2026-12-01, = feature_pipeline's Markov_PC1-3); the Markov section below
+# still shows all four variants. col -> (variant, pc).
+AVAILABLE_VARIANTS = [v for v in live_board_markov.AVAILABLE_VARIANTS if v == fp.MARKOV_FEATURE_VARIANT]
 MARKOV_COLS = {live_board_markov.pc_column(v, pc): (v, pc) for v in AVAILABLE_VARIANTS for pc in MARKOV_PCS}
-DEFAULT_PC_VARIANT = "n_transitions" if "n_transitions" in AVAILABLE_VARIANTS else AVAILABLE_VARIANTS[0]
+DEFAULT_PC_VARIANT = fp.MARKOV_FEATURE_VARIANT
 
 
 def markov_pc_df(variant):
@@ -139,6 +141,8 @@ def family_of(col):
     PCs of a Markov variant (one mean matrix)."""
     if col in MARKOV_COLS:
         return f"markov_{MARKOV_COLS[col][0]}"
+    if col.endswith(fp.CV_SUFFIX):  # a CV is its own measurement (decision 2026-12-01)
+        return col
     return fp._domain_base_name(col)
 
 
@@ -162,6 +166,41 @@ def apply_exclusions(df, excl_key):
 
 def exclusion_key(rows):
     return tuple(sorted({(r["participant"], r["family"]) for r in (rows or [])}))
+
+
+def initial_exclusions():
+    """The table starts from the newest export (fp.latest_heatmap_exclusions_csv, the same
+    file the pipeline applies - decision Noam 2026-12-01); one row per participant x family."""
+    path = fp.latest_heatmap_exclusions_csv()
+    if path is None:
+        return [], None
+    ex = pd.read_csv(path)
+    rows = []
+    for (p, fam), g in ex.groupby(["participant", "family"], sort=False):
+        r = g.iloc[0]
+        rows.append({"participant": p, "group": r["group"], "family": fam, "columns": list(g["column"]),
+                     "features": ", ".join(display_name(c) for c in g["column"]), "flagged_on": r["flagged_on"],
+                     "rule": r["rule"], "added": r["added"]})
+    return rows, path
+
+
+INITIAL_EXCLUSIONS, INITIAL_EXCLUSIONS_PATH = initial_exclusions()
+
+
+def load_reliability_summary():
+    """feature -> Spearman-Brown reliability (fp.compute_reliability_summary). The pipeline's
+    Markov_PC<k> is this board's markov_<feature variant>_PC<k>."""
+    if not os.path.exists(RELIABILITY_SUMMARY_CSV):
+        print(f"No reliability summary at {RELIABILITY_SUMMARY_CSV} - reliability filter off.")
+        return None
+    t = pd.read_csv(RELIABILITY_SUMMARY_CSV)
+    t["feature"] = t["feature"].map(lambda f: live_board_markov.pc_column(fp.MARKOV_FEATURE_VARIANT, f[7:])
+                                    if f.startswith("Markov_PC") else f)
+    return t
+
+
+REL_SUMMARY = load_reliability_summary()
+UNRELIABLE = fp.unreliable_features(REL_SUMMARY)
 
 
 def load_reliability_cache():
@@ -755,6 +794,260 @@ def feature_selector():
     return html.Div(blocks, className="sidebar")
 
 
+# ============================================================
+# 4b. RELIABILITY + FEATURE PCA SECTIONS (decision Noam 2026-12-01)
+# ============================================================
+LEVEL_SYMBOL = {"trial": "circle", "event": "square", "panel": "triangle-up"}
+
+
+def reliability_summary_figure():
+    t = REL_SUMMARY
+    if t is None or t.empty:
+        return go.Figure().update_layout(title="No reliability summary - run the pipeline or extend_feature_run.py")
+    t = t.copy()
+    t["dom"] = t["feature"].map(domain_of)
+    order = [f for d in DOMAIN_KEYS for f in t.loc[t["dom"] == d].sort_values("reliability")["feature"]]
+    fig = go.Figure()
+    for lvl, g in t.groupby("level"):
+        fig.add_trace(go.Scatter(
+            x=g["reliability"], y=[display_name(f) for f in g["feature"]], mode="markers", name=f"{lvl} split",
+            marker=dict(symbol=LEVEL_SYMBOL.get(lvl, "circle"), size=10, color=[DOMAIN_COLOR[d] for d in g["dom"]],
+                        line=dict(width=1.5, color=["black" if p else "rgba(0,0,0,0)" for p in g["passes"]])),
+            text=g["basis"] + ", n = " + g["n"].astype(int).astype(str),
+            hovertemplate="%{y}: %{x:.2f}<br>%{text}<extra></extra>"))
+    fig.add_vline(x=fp.RELIABILITY_THRESHOLD, line_dash="dash",
+                  annotation_text=f"{fp.RELIABILITY_THRESHOLD}", annotation_position="top")
+    fig.update_yaxes(categoryorder="array", categoryarray=[display_name(f) for f in order], tickfont=dict(size=10))
+    fig.update_layout(template="plotly_white", height=18 * len(t) + 160, margin=dict(t=80, l=10),
+                      xaxis=dict(title="split-half reliability, Spearman–Brown corrected",
+                                 range=[min(-0.1, t["reliability"].min() - 0.05), 1.02]),
+                      legend=dict(orientation="h", y=1.02, x=0, yanchor="bottom"),
+                      title="Reliability per feature (colour = domain; black edge = passes; symbol = split used)"
+                            + demo_sub(DF))
+    return fig
+
+
+def reliability_panel():
+    return html.Div([
+        html.H3("Reliability", style={"marginTop": 0}),
+        html.Div([
+            "One split-half value per feature, Spearman–Brown corrected (the reliability of the participant's "
+            "full mean). Trial-level features (●) are split by trials and per-event features (■) by events, "
+            "the pipeline's own split. Features that only exist per panel (▲: slopes, SD columns, CVs, Markov PCs, "
+            "score) are split 3 vs 3 panels. ",
+            html.B(f"Features below {fp.RELIABILITY_THRESHOLD} are left out of the heatmap (top-bar toggle) and "
+                   f"out of the feature PCA."),
+            f" Source: {RELIABILITY_SUMMARY_CSV}"], style={"fontSize": "12px", "color": "#555"}),
+        dcc.Graph(id="rel-summary", figure=reliability_summary_figure(), config={"displaylogo": False}),
+    ], className="panel")
+
+
+# ---------- feature PCA ----------
+def to_pipeline_names(df):
+    """The board's Markov columns -> the pipeline's Markov_PC<k> (feature_pca works in
+    pipeline names, so its outside-variable rules apply)."""
+    return df.rename(columns={c: f"Markov_{pc}" for c, (v, pc) in MARKOV_COLS.items()})
+
+
+def from_pipeline_name(f):
+    return live_board_markov.pc_column(fp.MARKOV_FEATURE_VARIANT, f[len("Markov_"):]) \
+        if f.startswith("Markov_PC") else f
+
+
+REL_PIPE = None if REL_SUMMARY is None else REL_SUMMARY.assign(
+    feature=REL_SUMMARY["feature"].map(lambda f: f"Markov_{MARKOV_COLS[f][1]}" if f in MARKOV_COLS else f))
+DF_PIPE = to_pipeline_names(DF)
+PCA_COLOR_OPTIONS = [{"label": "SDMT score", "value": "score"}, {"label": "group (HC / MS)", "value": "group"}] + [
+    {"label": display_name(f), "value": f} for f in ALL_FEATURES if f != "score"]
+
+
+def _dom_color(f):
+    return fp.DOMAIN_COLORS[fp.FEATURE_DOMAIN.get(fp._domain_base_name(f), "grey")]
+
+
+def pca_checklist(version):
+    cand = feature_pca.candidates(DF_PIPE, version, REL_PIPE)
+    pool = fp._order_features_by_domain(cand.loc[cand["status"] == "candidate", "feature"].tolist())
+    rel = {} if REL_PIPE is None else REL_PIPE.set_index("feature")["reliability"].to_dict()
+    opts = [{"label": html.Span(f + (f"  (rel {rel[f]:.2f})" if f in rel else ""), style={"color": _dom_color(f)}),
+             "value": f} for f in pool]
+    default, source = feature_pca.default_features(DF_PIPE, version, REL_PIPE, PCA_SELECTION_JSON)
+    return opts, default, source, cand
+
+
+@lru_cache(maxsize=32)
+def pca_result(group, version, features, excl_key):
+    df = to_pipeline_names(apply_exclusions(subset_df(group), excl_key))
+    return feature_pca.run(df, list(features), REL_PIPE)
+
+
+def _bg(v):
+    """Cell background by sign (red +, blue -) and size (opacity = |value|)."""
+    if pd.isna(v):
+        return "#fff"
+    a = min(abs(v), 1.0)
+    return f"rgba(214,39,40,{a:.2f})" if v > 0 else f"rgba(31,119,180,{a:.2f})"
+
+
+def _cell(v, bold_at=0.4, txt=None):
+    return html.Td(txt if txt is not None else f"{v:.2f}",
+                   style={"background": _bg(v), "textAlign": "right",
+                          "fontWeight": "bold" if pd.notna(v) and abs(v) >= bold_at else "normal"})
+
+
+def loadings_html(res):
+    t = res["loadings"]
+    pcs = [c for c in t.columns if c.startswith("PC")]
+    comm = res["diag"].set_index("feature")["communality"]
+    head = html.Tr([html.Th("domain"), html.Th("feature")]
+                   + [html.Th(p + (" (retained)" if i < res["k"] else "")) for i, p in enumerate(pcs)]
+                   + [html.Th(f"communality ({res['k']} PC)")])
+    rows = [html.Tr([html.Td(r["domain"], style={"color": fp.DOMAIN_COLORS[r["domain_key"]], "fontWeight": "bold"}),
+                     html.Td(r["feature"])] + [_cell(r[p]) for p in pcs] + [html.Td(f"{comm[r['feature']]:.2f}")])
+            for _, r in t.iterrows()]
+    return html.Table([head] + rows, className="small-table")
+
+
+def outside_html(res):
+    t = res["outside"]
+    if t.empty:
+        return html.Div("No outside variables.")
+    r = t.pivot(index="variable", columns="PC", values="r")
+    q = t.pivot(index="variable", columns="PC", values="p_fdr")
+    n = t.groupby("variable")["n"].max()
+    why = t.groupby("variable")["reason_outside"].first()
+    order = r.abs().max(axis=1).sort_values(ascending=False).index
+    pcs = list(r.columns)
+    head = html.Tr([html.Th("variable")] + [html.Th(f"r with {p}") for p in pcs] + [html.Th("n"),
+                                                                                       html.Th("why outside")])
+    rows = []
+    for v in order:
+        cells = []
+        for p in pcs:
+            qq = q.loc[v, p]
+            stars = "***" if qq < .001 else "**" if qq < .01 else "*" if qq < .05 else ""
+            cells.append(_cell(r.loc[v, p], bold_at=0.3, txt=f"{r.loc[v, p]:.2f}{stars}"))
+        rows.append(html.Tr([html.Td(display_name(from_pipeline_name(v)))] + cells
+                            + [html.Td(int(n[v])), html.Td(why[v], style={"fontSize": "11px", "color": "#666"})]))
+    return html.Div([html.Div("Pearson r (pairwise n); stars = BH-FDR q < .05 / .01 / .001 over the whole table; "
+                              "sorted by the largest |r|.", style={"fontSize": "12px", "color": "#555"}),
+                     html.Table([head] + rows, className="small-table")])
+
+
+def diagnostics_html(res):
+    d = res["diag"]
+    head = html.Tr([html.Th(c) for c in ("feature", "domain", "reliability", "max |r| (with)", "MSA",
+                                         "communality", "leave-one-out congruence", "flags")])
+    rows = []
+    for _, r in d.iterrows():
+        rows.append(html.Tr([
+            html.Td(r["feature"]), html.Td(r["domain"], style={"fontSize": "11px"}),
+            html.Td("" if pd.isna(r["reliability"]) else f"{r['reliability']:.2f}"),
+            html.Td(f"{r['max_abs_r']:.2f} ({r['max_r_with']})"), html.Td(f"{r['MSA']:.2f}"),
+            html.Td(f"{r['communality']:.2f}"),
+            html.Td("" if pd.isna(r["loo_congruence_min"]) else f"{r['loo_congruence_min']:.2f}"),
+            html.Td(r["flags"], style={"color": "#b00", "fontSize": "11px"})],
+            style={"background": "#fff4f4"} if r["flags"] else None))
+    return html.Div([html.Div(f"Overall KMO = {res['kmo']:.2f} (≥ .6 acceptable, ≥ .8 good).",
+                              style={"fontWeight": "bold"}),
+                     html.Table([head] + rows, className="small-table")])
+
+
+def redundancy_html(res, thr):
+    R = pd.DataFrame(res["R"], index=res["features"], columns=res["features"])
+    rel = {} if REL_PIPE is None else REL_PIPE.set_index("feature")["reliability"].to_dict()
+    pairs = [(a, b, R.loc[a, b]) for i, a in enumerate(R.index) for b in R.index[i + 1:] if abs(R.loc[a, b]) >= thr]
+    if not pairs:
+        return html.Div(f"No pair with |r| ≥ {thr} among the selected features.", style={"color": "#2a7"})
+    rows = []
+    for a, b, r in sorted(pairs, key=lambda x: -abs(x[2])):
+        weaker = a if rel.get(a, 1) < rel.get(b, 1) else b
+        rows.append(html.Tr([html.Td(a), html.Td(b), _cell(r, bold_at=thr), html.Td(f"uncheck {weaker}?",
+                                                                                   style={"color": "#b00"})]))
+    return html.Div([html.Div("r after the PCA's transforms (log, z); suggestion = the less reliable of the two.",
+                              style={"fontSize": "11px", "color": "#666"}),
+                     html.Table([html.Tr([html.Th("feature A"), html.Th("feature B"), html.Th("r"), html.Th("")])]
+                                + rows, className="small-table")])
+
+
+def notes_html(res, cand):
+    filled = res["info"]["filled"]
+    by_f = filled.groupby("feature").size().to_dict() if not filled.empty else {}
+    outside = cand[cand["status"] != "candidate"]
+    return html.Div([
+        html.H4("Notes"),
+        html.Ul([
+            html.Li(f"N = {len(res['scores'])} participants in this PCA; "
+                    f"{len(res['info']['dropped'])} dropped for > {int(100 * feature_pca.MAX_MISSING_FRACTION)}% "
+                    f"missing features ({', '.join(res['info']['dropped']) or 'none'})."),
+            html.Li(f"{len(filled)} missing cells filled with the feature median: "
+                    + (", ".join(f"{k} ({v})" for k, v in by_f.items()) or "none")
+                    + ". These include the heatmap-exclusion cells (the exclusions table above)."),
+            html.Li("Transforms: " + (", ".join(
+                f"{r['feature']} ({'flipped ' if r['flipped'] else ''}{'log' if r['log_transformed'] else ''})"
+                for _, r in res["info"]["transforms"].iterrows() if r["flipped"] or r["log_transformed"]) or "none")
+                    + "; then z-scored over this PCA's sample (no age adjustment)."),
+        ]),
+        html.Details([html.Summary(f"Variables not offered for this version ({len(outside)}) and why"),
+                      html.Table([html.Tr([html.Th("variable"), html.Th("status"), html.Th("reason")])]
+                                 + [html.Tr([html.Td(display_name(from_pipeline_name(r["feature"]))),
+                                             html.Td(r["status"]), html.Td(r["reason"])])
+                                    for _, r in outside.iterrows()], className="small-table")]),
+    ])
+
+
+def pca_panel():
+    opts, default, source, _ = pca_checklist("gaze")
+    small = {"fontSize": "12px", "color": "#555"}
+    return html.Div([
+        html.H3("Feature PCA", style={"marginTop": 0}),
+        html.Div(["PCA of the correlation matrix of the selected features (log for skewed durations/dispersions, "
+                  "z-scored over the sample; no age adjustment). Components kept = eigenvalue above the 95th "
+                  "percentile of 1000 permuted eigenvalues (parallel analysis). The heatmap exclusions table above "
+                  "blanks those cells here too (filled with the feature median). The top-bar Group filter applies. ",
+                  html.B("Same code as the pipeline (feature_pca.py); 'Save selection' makes the pipeline use "
+                         "your feature list.")], style=small),
+        html.Div([
+            html.Div(["Version:", radio("pca-version", [{"label": l, "value": k}
+                                                        for k, l in feature_pca.VERSIONS.items()], "gaze")],
+                     className="ctl"),
+            html.Div(["Colour by:", dcc.Dropdown(id="pca-color", options=PCA_COLOR_OPTIONS, value="score",
+                                                 clearable=False, style={"width": "320px"})], className="ctl"),
+        ], className="top", style={"border": "none", "padding": "6px 0"}),
+        html.Div([
+            html.Div([
+                html.B("Features in the PCA"),
+                html.Div(id="pca-source", style={"fontSize": "11px", "color": "#666"}),
+                html.Div([html.Button("Default selection", id="pca-default", n_clicks=0),
+                          html.Button("Save selection for the pipeline", id="pca-save", n_clicks=0)],
+                         className="btn-row"),
+                html.Div(id="pca-save-status", style={"fontSize": "11px", "color": "#444"}),
+                dcc.Checklist(id="pca-feats", options=opts, value=default, inputStyle={"marginRight": "4px"}),
+                html.Hr(),
+                html.B("Redundancy check"),
+                html.Div(["flag pairs with |r| ≥", dcc.Input(id="pca-red-thr", type="number", value=feature_pca.REDUNDANCY_R,
+                                                            step=0.05, min=0, max=1, style={"width": "70px"})],
+                         className="ctl"),
+                html.Div(id="pca-redundancy"),
+            ], className="sidebar"),
+            html.Div([dcc.Loading(dcc.Graph(id="pca-elbow")), dcc.Loading(dcc.Graph(id="pca-3d")),
+                      dcc.Loading(dcc.Graph(id="pca-2d"))], style={"flex": 1, "minWidth": 0}),
+        ], className="main", style={"padding": "0"}),
+        html.H4("Loadings (sorted by domain; cell colour = sign and size, red + / blue −; bold |loading| ≥ .40)"),
+        html.Div(id="pca-loadings"),
+        html.H4("PC correlations with the variables kept outside the PCA"),
+        html.Div(id="pca-outside"),
+        html.H4("Feature diagnostics: which features help or harm the PCA"),
+        html.Div(["Never judged by correlation with the score. Reliability: noise pulls on the components. "
+                  "max |r|: near-duplicates give one construct double weight. MSA (Kaiser): < .5 = shares little "
+                  "with the rest. Communality: < .3 = mostly its own variance. Leave-one-out congruence: Tucker φ "
+                  "between the retained components with and without the feature (≥ .95 = unchanged; < .85 = the "
+                  "feature drives the solution)."], style=small),
+        html.Div(id="pca-diag"),
+        html.Div(id="pca-notes"),
+    ], className="panel")
+
+
 app = Dash(__name__, title="Feature live board")
 app.index_string = app.index_string.replace("</head>", """<style>
 body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0;background:#fafafa;color:#222}
@@ -788,6 +1081,8 @@ app.layout = html.Div([
         html.Div(["Target:", dcc.Dropdown(id="target", options=feature_options, value="score", clearable=False,
                                           style={"width": "230px"})], className="ctl"),
         dcc.Checklist(id="mask-ns", options=[{"label": "Mask p_FDR ≥ .05", "value": "on"}], value=[]),
+        dcc.Checklist(id="rel-only", options=[{"label": f"Only reliable features (≥ {fp.RELIABILITY_THRESHOLD})",
+                                               "value": "on"}], value=["on"]),
         html.Div(["Cell text:", radio("cell-text", [{"label": "r", "value": "r"}, {"label": "n", "value": "n"}], "r")],
                  className="ctl"),
         html.Button("Mean vs SD grid", id="meansd-btn", n_clicks=0),
@@ -797,8 +1092,9 @@ app.layout = html.Div([
                        style={"flex": 1, "overflow": "auto"})], className="main"),
     dcc.Store(id="order-store"),
     dcc.Store(id="pc-names-store", data=live_board_markov.load_pc_names()),
-    # Exclusion table lives in the browser's local storage so a refresh doesn't lose it.
-    dcc.Store(id="excl-store", storage_type="local", data=[]),
+    # Exclusion table starts from the newest saved export (decision 2026-12-01) - the same
+    # file the pipeline applies; "Save CSV" writes a new export, which the next start loads.
+    dcc.Store(id="excl-store", storage_type="memory", data=INITIAL_EXCLUSIONS),
     html.Div([
         html.H3("Pairwise relationship", style={"marginTop": 0}),
         html.Div([
@@ -855,6 +1151,8 @@ app.layout = html.Div([
     html.Div([html.H3("Stability", style={"marginTop": 0}), html.Div(id="stability", className="two")],
              className="panel"),
     html.Div(id="meansd", className="panel", style={"display": "none"}),
+    reliability_panel(),
+    pca_panel(),
     live_board_markov.layout(feature_options),
 ])
 
@@ -886,9 +1184,11 @@ def update_selection(_r, _a, _n, dom_all, current, ids):
               Input("group", "value"), Input("method", "value"), Input("scheme", "value"),
               Input("cluster-abs", "value"), Input("target", "value"), Input("mask-ns", "value"),
               Input("cell-text", "value"), Input({"type": "feat-list", "domain": ALL}, "value"),
-              Input("excl-store", "data"), Input("pc-names-store", "data"))
-def update_heatmap(group, method, scheme, cluster_abs, target, mask_ns, cell_text, lists, excl_rows, names):
+              Input("excl-store", "data"), Input("pc-names-store", "data"), Input("rel-only", "value"))
+def update_heatmap(group, method, scheme, cluster_abs, target, mask_ns, cell_text, lists, excl_rows, names, rel_only):
     selected = [f for f in ALL_FEATURES if any(f in l for l in lists)]
+    if rel_only:  # decision 2026-12-01: features with known reliability < threshold left out
+        selected = [f for f in selected if f not in UNRELIABLE]
     df = subset_df(group)
     selected = [f for f in selected if df[f].dropna().nunique() > 1]
     if len(selected) < 2:
@@ -916,8 +1216,9 @@ def name_options(names, ids):
 def update_exclusions(_add, _clear, table_rows, store, group, x, y, rule, k, thr, axes_sel):
     trig = ctx.triggered_id
     store = store or []
-    if trig is None:  # page load: show what local storage kept
-        return store, store, ""
+    if trig is None:  # page load: the newest export
+        return store, store, (f"Loaded {len(store)} exclusion(s) from {INITIAL_EXCLUSIONS_PATH}"
+                              if INITIAL_EXCLUSIONS_PATH else "")
     if trig == "excl-clear":
         return [], [], "Cleared all exclusions."
     if trig == "excl-table":  # a row was deleted in the table
@@ -953,7 +1254,7 @@ def save_exclusions(_n, rows):
     # Long format (one row per participant x excluded column) so it can be fed straight back
     # in: set those cells to NaN before computing the heatmap outside the board.
     long = [{**{k: r[k] for k in ("participant", "group", "family", "flagged_on", "rule", "added")}, "column": c}
-            for r in rows for c in FAMILY_COLUMNS.get(r["family"], [])]
+            for r in rows for c in (FAMILY_COLUMNS.get(r["family"]) or r.get("columns") or [])]
     os.makedirs(EXPORT_DIR, exist_ok=True)
     path = os.path.join(EXPORT_DIR, f"heatmap_exclusions_{pd.Timestamp.now().strftime('%Y_%m_%d_%H%M%S')}.csv")
     pd.DataFrame(long, columns=["participant", "group", "family", "column", "flagged_on", "rule", "added"]) \
@@ -994,6 +1295,61 @@ def toggle_meansd(n, group):
     if not n or n % 2 == 0:
         return [], {"display": "none"}
     return [html.H3("Mean vs SD", style={"marginTop": 0}), dcc.Graph(figure=mean_sd_grid(group))], {}
+
+
+@app.callback(Output("pca-feats", "options"), Output("pca-feats", "value"), Output("pca-source", "children"),
+              Input("pca-version", "value"), Input("pca-default", "n_clicks"))
+def pca_feature_list(version, _n):
+    opts, default, source, cand = pca_checklist(version)
+    if ctx.triggered_id == "pca-default":
+        pool = cand.loc[cand["status"] == "candidate", "feature"]
+        default = [f for f in pool if f not in feature_pca.DEFAULT_REDUNDANCY_DROP]
+        source = "default (Phase B redundancy drop)"
+    return opts, default, f"Selection: {source}"
+
+
+def _pca_or_message(group, version, feats, excl_rows):
+    feats = sorted(feats or [])
+    if len(feats) < 3:
+        return None, "Select at least three features."
+    return pca_result(group, version, tuple(feats), exclusion_key(excl_rows)), None
+
+
+@app.callback(Output("pca-redundancy", "children"), Output("pca-elbow", "figure"), Output("pca-loadings", "children"),
+              Output("pca-outside", "children"), Output("pca-diag", "children"), Output("pca-notes", "children"),
+              Input("group", "value"), Input("pca-version", "value"), Input("pca-feats", "value"),
+              Input("excl-store", "data"), Input("pca-red-thr", "value"))
+def update_pca(group, version, feats, excl_rows, thr):
+    res, msg = _pca_or_message(group, version, feats, excl_rows)
+    if res is None:
+        return msg, go.Figure().update_layout(title=msg), "", "", "", ""
+    cand = feature_pca.candidates(DF_PIPE, version, REL_PIPE)
+    return (redundancy_html(res, thr if thr is not None else feature_pca.REDUNDANCY_R),
+            feature_pca.elbow_figure(res, f"{feature_pca.VERSIONS[version]} · {group}: "),
+            loadings_html(res), outside_html(res), diagnostics_html(res), notes_html(res, cand))
+
+
+@app.callback(Output("pca-3d", "figure"), Output("pca-2d", "figure"),
+              Input("group", "value"), Input("pca-version", "value"), Input("pca-feats", "value"),
+              Input("excl-store", "data"), Input("pca-color", "value"))
+def update_pca_scatter(group, version, feats, excl_rows, color):
+    res, msg = _pca_or_message(group, version, feats, excl_rows)
+    if res is None:
+        empty = go.Figure().update_layout(title=msg)
+        return empty, empty
+    df = to_pipeline_names(subset_df(group))
+    color = f"Markov_{MARKOV_COLS[color][1]}" if color in MARKOV_COLS else color
+    return feature_pca.scatter3d_figure(res, df, color), feature_pca.scatter2d_figure(res, df, color)
+
+
+@app.callback(Output("pca-save-status", "children"), Input("pca-save", "n_clicks"),
+              State("pca-version", "value"), State("pca-feats", "value"), prevent_initial_call=True)
+def save_pca_selection(_n, version, feats):
+    feats = feats or []
+    if len(feats) < 3:
+        return "Not saved - select at least three features."
+    feature_pca.save_selection(PCA_SELECTION_JSON, version, feats)
+    return f"Saved {len(feats)} features for '{version}' -> {PCA_SELECTION_JSON}; the pipeline's PCA now uses them."
 
 
 live_board_markov.register_callbacks(app)

@@ -33,16 +33,21 @@ What changes:
     PSO (evt 3) and unlabeled (evt 0) samples do not.
 
 Also writes fxsp_fixation_bcea_per_evt_all_partici.csv: one row per fixation in the same
-panel-1 annotations, BCEA in deg^2 and normalized units (see compute_fixation_bcea).
+panel-1 annotations, BCEA in deg^2 and normalized units (see compute_fixation_bcea), and
+fxsp_window_bcea_700_1700ms_per_trial.csv / _per_participant.csv: annotation-free BCEA over
+700-1700 ms after each stimulus onset (see compute_window_bcea).
 
 Usage:
   python saccade_latency_analysis.py                       # full population, today's run dir
   python saccade_latency_analysis.py --run-dir <dir>       # resume / write elsewhere
   python saccade_latency_analysis.py --participants AM367 KN566
+  python saccade_latency_analysis.py --window-bcea-only <out_dir>   # window BCEA only, no model
 """
 import argparse
 import glob
+import io
 import os
+import re
 import time
 
 import numpy as np
@@ -92,6 +97,50 @@ MAX_FILLED_IN_FIXATION_PCT = BCEA_MAX_FILLED_IN_FIXATION_PCT
 CM2_PER_NORM_UNIT = SCREEN_WIDTH_CM * SCREEN_HEIGHT_CM
 DEG2_PER_NORM_UNIT = CM2_PER_NORM_UNIT * deg_per_cm ** 2
 
+# Window BCEA (decision 2026-11-26) - fixation dispersion WITHOUT the event annotation:
+# stimuli appear every 2000 ms (panel-1 messages, 100 trials), and the window 700-1700 ms
+# after each onset is past the saccade to the new target (latency median ~0.2 s, kept
+# range 0.1-0.5 s) and still before the next one, so gaze there is holding the target.
+# Per trial: the window's real samples (interpolated / outlier-filled ones dropped - BCEA
+# needs no continuity), those within WINDOW_BCEA_STIMULUS_RADIUS_DEG of the stimulus,
+# trimmed on x AND y (a sample outside on either axis is dropped), then BCEA over the rest.
+# Two trims are computed (decision 2026-11-26), WINDOW_BCEA_TRIMS: "median_robust_sd" =
+# median +- 2 robust SD (the default) and "mean_sd" = mean +- 2 SD. Robust SD = 1.4826 * MAD (median
+# absolute deviation from the median); 1.4826 = 1 / Phi^-1(0.75) makes it equal the SD for
+# normal data (Rousseeuw & Croux, 1993, J Am Stat Assoc 88:1273-1283), and unlike the SD
+# it is not inflated by the outliers it is meant to remove (Leys et al., 2013, J Exp Soc
+# Psychol 49:764-766). Decision 2026-11-26: plain median +- 2 SD left ~1/4 of windows
+# (those with a late saccade / drift) with their outliers inside the band - BCEA ~2x. Per trial, not pooled over trials: the
+# target moves up to ~29 deg between trials, so a pooled ellipse would measure the target
+# layout, not fixation stability. BCEA over a period of steady fixation on a target as
+# in Crossland & Rubin (2002, Optom Vis Sci 79:735-739); the trimming makes it robust to
+# stray samples (small corrective saccades, blinks edges) left in the window.
+WINDOW_BCEA_START_MS = 700
+WINDOW_BCEA_END_MS = 1700
+WINDOW_BCEA_SD_MULTIPLIER = 2
+MAD_TO_SD = 1.4826
+# Diagnostic flag only: a window "had outliers" when its plain SD (x or y) exceeds this
+# multiple of its robust SD.
+WINDOW_OUTLIER_SD_RATIO = 2
+WINDOW_BCEA_TRIMS = ("median_robust_sd", "mean_sd")
+# No cap on the window's filled-in share (decision 2026-11-26): filled-in samples are
+# already left out, so a 15% cap (carried over from the fixation rule) only discarded
+# trials with a blink that still had hundreds of real on-target samples (e.g. DN859 kept
+# 20 -> 92 of 100 trials without it). "Not enough data" is WINDOW_BCEA_MIN_SAMPLES alone.
+# Only gaze on the stimulus (decision 2026-11-26): before the trim, a window keeps only
+# samples within this distance of that trial's stimulus (positions from the task logfile,
+# load_fxsp_stimulus_positions). Chosen from the distance-from-stimulus distribution (6
+# participants, all ~100 trials pooled, each sample vs. its own trial's stimulus): one
+# dominant mode around the stimulus (92-100% of samples, peak 0.3-0.8 deg = calibration
+# offset + scatter) bounded at 0.7-2.3 deg (median + 2 robust SD / mean + 2 SD / p95);
+# 2.5 deg covers the widest of them while excluding looks elsewhere (other modes at
+# 4-23 deg, e.g. back to the previous stimulus). Data-driven, not a published standard.
+WINDOW_BCEA_STIMULUS_RADIUS_DEG = 2.5
+# A trial is excluded when fewer samples than this reach the BCEA (after dropping
+# filled-in samples, the stimulus radius and the trim): 150 samples = 250 ms at 600 Hz
+# (decision 2026-11-26; 300 kept only ~230 fewer trials out of 11,600).
+WINDOW_BCEA_MIN_SAMPLES = 150
+
 EVENT_NAMES = {FIXATION_IDX: "fixation", SACCADE_IDX: "saccade", PSO_IDX: "pso", 0: "unlabeled"}
 SACCADE_GAZE_TYPE = "saccade"
 
@@ -138,7 +187,7 @@ def _load_fxsp_mat(subject_path):
     if not mat_files:
         raise FileNotFoundError(f"no *{TASK}*.mat in {task_dir}")
     mat_path = max(mat_files, key=os.path.getsize)  # as Maysan: largest file wins
-    return scio.loadmat(mat_path, struct_as_record=False, squeeze_me=True), mat_path
+    return _loadmat_retry(mat_path), mat_path
 
 
 # Dom_Eye typed with the Hebrew keyboard layout (the same slip ParticipantGazeDataManager
@@ -380,6 +429,149 @@ def compute_fixation_bcea(samples_df, interpolated, panel_messages, sampling_rat
     return pd.DataFrame(rows), counts
 
 
+def robust_sd(v):
+    """1.4826 * MAD - the SD of normal data, estimated without being pulled by outliers."""
+    return MAD_TO_SD * np.median(np.abs(v - np.median(v)))
+
+
+def _read_bytes(path):
+    """Whole file as bytes. On the SMB share, close() raises OSError (Errno 9) for some
+    files after a complete, correct read - so the read is checked against the file size
+    and a close error is ignored."""
+    fh = open(path, "rb")
+    data = fh.read()
+    try:
+        fh.close()
+    except OSError:
+        pass
+    if len(data) != os.path.getsize(path):
+        raise OSError(f"short read of {path}: {len(data)} of {os.path.getsize(path)} bytes")
+    return data
+
+
+def _loadmat_retry(path, tries=4, wait_s=10):
+    """scipy.io.loadmat via an in-memory copy, with retries. On the SMB share
+    (/Volumes/Noam_M), scipy's own file access fails for some .mat files every time
+    (OSError Errno 9 on close, e.g. CA984, DS948) - so the bytes are read with
+    _read_bytes and parsed from memory. Retries cover the
+    share's intermittent dropouts (Errno 6/9)."""
+    for attempt in range(tries):
+        try:
+            return scio.loadmat(io.BytesIO(_read_bytes(path)), struct_as_record=False, squeeze_me=True)
+        except OSError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(wait_s)
+
+
+def load_fxsp_stimulus_positions(subject_path, panel):
+    """Per-trial stimulus positions (Tobii-normalized x, y, one per trial) from the task's
+    logfile (logs{1}.settings.fixtask.xy_coordinates: px from screen centre, y down, on the
+    10 x 10 grid). A session can leave several logfiles (aborted 'quit_*' runs, duplicates),
+    so every logfile from the analysed .mat's date is tried and the one whose sequence
+    best matches the gaze (median distance of each trial's 700-1700 ms median gaze to its
+    stimulus) is used. Returns dict(x_norm, y_norm, logfile, match_offset_deg) or None."""
+    task_dir = _fxsp_dir(subject_path)
+    m = re.search(r"_(\d{2})(\d{2})(\d{4})_\d{4}", os.path.basename(panel["mat_path"]))
+    date_key = f"{m.group(1)}.{m.group(2)}.{m.group(3)[2:]}" if m else ""
+    candidates = [f for f in os.listdir(task_dir) if "logfile" in f.lower() and f.endswith(".mat") and date_key in f]
+    gaze, filled = panel["gaze"], panel["interpolated"]
+    onsets = np.array([float(msg[0]) for msg in panel["messages"]])[:-1]
+    med = []
+    for onset in onsets:
+        w = (gaze[:, 2] >= onset + WINDOW_BCEA_START_MS * 1000) & (gaze[:, 2] < onset + WINDOW_BCEA_END_MS * 1000) & ~filled
+        med.append(np.median(gaze[w, :2], axis=0) if w.any() else [np.nan, np.nan])
+    med = np.array(med)
+    best = None
+    for fname in candidates:
+        try:
+            logs = _loadmat_retry(os.path.join(task_dir, fname))["logs"]
+            xy = np.asarray((logs[0] if isinstance(logs, np.ndarray) else logs).settings.fixtask.xy_coordinates, float)
+        except Exception:
+            continue
+        if len(xy) < len(onsets):
+            continue
+        x_norm, y_norm = (xy[:, 0] + SCREEN_W_PX / 2) / SCREEN_W_PX, (xy[:, 1] + SCREEN_H_PX / 2) / SCREEN_H_PX
+        offset = np.nanmedian(np.hypot((med[:, 0] - x_norm[:len(onsets)]) * SCREEN_WIDTH_CM,
+                                       (med[:, 1] - y_norm[:len(onsets)]) * SCREEN_HEIGHT_CM)) * deg_per_cm
+        if best is None or offset < best["match_offset_deg"]:
+            best = {"x_norm": x_norm, "y_norm": y_norm, "logfile": fname, "match_offset_deg": float(offset)}
+    return best
+
+
+def compute_window_bcea(panel, stimulus, trim="median_robust_sd"):
+    """Per-trial window BCEA (WINDOW_BCEA_* above) from load_fxsp_fixation_panel's output and
+    load_fxsp_stimulus_positions - no annotation involved. Trial i's window is
+    [onset_i + START, onset_i + END) on the Tobii clock (messages and gaze share it); the
+    last message ('fixation task done') is not a trial. Per trial: real (not filled-in)
+    samples -> within WINDOW_BCEA_STIMULUS_RADIUS_DEG of the stimulus -> trim (trim=
+    "median_robust_sd": median +- 2 robust SD; "mean_sd": mean +- 2 SD; on x and y) ->
+    BCEA, if >= WINDOW_BCEA_MIN_SAMPLES samples are left. Every trial gets a row;
+    excluded ones have included=False, an exclusion_reason and no BCEA.
+    Returns (rows_df, counts_dict)."""
+    from feature_pipeline import _bcea  # lazy: feature_pipeline imports this module
+
+    gaze, filled = panel["gaze"], panel["interpolated"]
+    ts = gaze[:, 2]
+    onsets = np.array([float(m[0]) for m in panel["messages"]])
+    rows = []
+    for trial_idx, (onset, next_onset) in enumerate(zip(onsets[:-1], onsets[1:])):
+        w = (ts >= onset + WINDOW_BCEA_START_MS * 1000) & (ts < min(onset + WINDOW_BCEA_END_MS * 1000, next_onset))
+        n_window, n_filled = int(w.sum()), int((w & filled).sum())
+        row = {"trial_idx": trial_idx, "included": False, "exclusion_reason": None,
+               "stimulus_x_norm": stimulus["x_norm"][trial_idx], "stimulus_y_norm": stimulus["y_norm"][trial_idx],
+               "n_samples_window": n_window, "n_interpolated_in_window": n_filled}
+        rows.append(row)
+        if n_window == n_filled:
+            row["exclusion_reason"] = "no real samples in window"
+            continue
+        x, y = gaze[w & ~filled, 0], gaze[w & ~filled, 1]
+        dist_deg = np.hypot((x - row["stimulus_x_norm"]) * SCREEN_WIDTH_CM,
+                            (y - row["stimulus_y_norm"]) * SCREEN_HEIGHT_CM) * deg_per_cm
+        near = dist_deg <= WINDOW_BCEA_STIMULUS_RADIUS_DEG
+        row.update({"n_real_samples": len(x), "n_near_stimulus": int(near.sum()),
+                    "median_distance_from_stimulus_deg": float(np.median(dist_deg))})
+        if near.sum() < WINDOW_BCEA_MIN_SAMPLES:
+            row["exclusion_reason"] = f"< {WINDOW_BCEA_MIN_SAMPLES} samples within {WINDOW_BCEA_STIMULUS_RADIUS_DEG} deg of stimulus"
+            continue
+        x, y = x[near], y[near]
+        if trim == "median_robust_sd":
+            mx, my, sx, sy = np.median(x), np.median(y), robust_sd(x), robust_sd(y)
+        elif trim == "mean_sd":
+            mx, my, sx, sy = x.mean(), y.mean(), np.std(x, ddof=1), np.std(y, ddof=1)
+        else:
+            raise ValueError(f"unknown trim {trim!r}")
+        keep = (np.abs(x - mx) <= WINDOW_BCEA_SD_MULTIPLIER * sx) & (np.abs(y - my) <= WINDOW_BCEA_SD_MULTIPLIER * sy)
+        raw_sd_x, raw_sd_y = np.std(x, ddof=1), np.std(y, ddof=1)
+        row["n_samples_in_bcea"] = int(keep.sum())
+        if keep.sum() < WINDOW_BCEA_MIN_SAMPLES:
+            row["exclusion_reason"] = f"< {WINDOW_BCEA_MIN_SAMPLES} samples left after the trim"
+            continue
+        bcea_norm = _bcea(list(zip(x[keep], y[keep])))
+        row["included"] = True
+        row.update({
+            "trim": trim, "centre_x_norm": mx, "centre_y_norm": my,
+            # diagnostics: spread before trimming (plain SD), the SD the band uses (robust or
+            # plain, per trim), and the spread of what was kept
+            "raw_std_x_cm": raw_sd_x * SCREEN_WIDTH_CM, "raw_std_y_cm": raw_sd_y * SCREEN_HEIGHT_CM,
+            "band_std_x_cm": sx * SCREEN_WIDTH_CM, "band_std_y_cm": sy * SCREEN_HEIGHT_CM,
+            "std_x_cm": x[keep].std(ddof=1) * SCREEN_WIDTH_CM, "std_y_cm": y[keep].std(ddof=1) * SCREEN_HEIGHT_CM,
+            "had_outliers": bool(max(raw_sd_x / max(robust_sd(x), 1e-12), raw_sd_y / max(robust_sd(y), 1e-12))
+                                 > WINDOW_OUTLIER_SD_RATIO),
+            "bcea_norm": bcea_norm,
+            "bcea_cm2": bcea_norm * CM2_PER_NORM_UNIT,
+            "bcea_deg2": bcea_norm * DEG2_PER_NORM_UNIT,
+        })
+    df = pd.DataFrame(rows)
+    reasons = df["exclusion_reason"]
+    counts = {"n_window_trials": len(df), "n_window_trials_kept": int(df["included"].sum()),
+              "n_window_trials_no_real_samples": int(reasons.str.contains("no real samples", na=False).sum()),
+              "n_window_trials_off_stimulus": int(reasons.str.contains("of stimulus", na=False).sum()),
+              "n_window_trials_too_few_after_trim": int(reasons.str.contains("after the trim", na=False).sum()),
+              "stimulus_logfile": stimulus["logfile"], "stimulus_match_offset_deg": stimulus["match_offset_deg"]}
+    return df, counts
+
+
 # ---------------------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------------------
@@ -416,6 +608,97 @@ def compiled_latencies_path(run_dir):
 
 def fixation_bcea_path(run_dir):
     return os.path.join(run_dir, OUTPUT_SUBDIR, "fxsp_fixation_bcea_per_evt_all_partici.csv")
+
+
+WINDOW_BCEA_CSV = "fxsp_window_bcea_700_1700ms_per_trial.csv"
+WINDOW_BCEA_SUMMARY_CSV = "fxsp_window_bcea_700_1700ms_per_participant.csv"
+
+
+def summarize_window_bcea(df_windows, counts_rows):
+    """One row per participant: trial counts and mean/median/SD of the included trials' BCEA."""
+    df_counts = pd.DataFrame(counts_rows)
+    if df_windows.empty:
+        return df_counts
+    stats = df_windows[df_windows["included"]].groupby("participant")["bcea_deg2"].agg(
+        window_bcea_deg2_mean="mean", window_bcea_deg2_median="median", window_bcea_deg2_std="std").reset_index()
+    return df_counts.merge(stats, on="participant", how="left")
+
+
+def window_bcea_for_participant(panel, subject_path):
+    """(rows_df, counts) of compute_window_bcea, or (None, reason) when the stimulus
+    positions can't be read (no usable logfile for the session)."""
+    stimulus = load_fxsp_stimulus_positions(subject_path, panel)
+    if stimulus is None:
+        return None, "no logfile with stimulus positions for this session"
+    return compute_window_bcea(panel, stimulus)
+
+
+WINDOW_BCEA_WIDE_CSV = "fxsp_window_bcea_per_trial_both_trims.csv"
+
+
+def main_window_bcea(out_dir, participant_whitelist=None, input_data_path=None):
+    """Window BCEA only, straight from the .mat files (no gazeNET, no annotation cache).
+    Each participant's panel and stimulus positions are loaded once and every trim in
+    WINDOW_BCEA_TRIMS is computed on the same data. Writes into out_dir:
+      - WINDOW_BCEA_WIDE_CSV: participant, group, trial (1-100), bcea_deg2_<trim> per trim
+        (NaN where that trim's trial was excluded) - one row per trial;
+      - per trim, the detailed per-trial table and the per-participant summary
+        (WINDOW_BCEA_CSV / WINDOW_BCEA_SUMMARY_CSV with a _<trim> suffix);
+      - window_bcea_skipped_participants.csv."""
+    os.makedirs(out_dir, exist_ok=True)
+    tables = {t: [] for t in WINDOW_BCEA_TRIMS}
+    counts_rows = {t: [] for t in WINDOW_BCEA_TRIMS}
+    skipped = []
+    for attempt in range(6):  # the SMB share occasionally returns an empty listing
+        subjects = [(g, s) for g, s in iter_fxsp_subject_dirs(input_data_path)
+                    if participant_whitelist is None or os.path.basename(s) in participant_whitelist]
+        if subjects:
+            break
+        time.sleep(20)
+    for i, (group, subject_path) in enumerate(subjects, 1):
+        participant = os.path.basename(subject_path)
+        try:
+            panel = load_fxsp_fixation_panel(subject_path)
+            stimulus = load_fxsp_stimulus_positions(subject_path, panel)
+        except Exception as e:
+            print(f"[{i}/{len(subjects)}] {group}/{participant}: SKIPPED - {e}")
+            skipped.append({"participant": participant, "group": group, "reason": str(e)})
+            continue
+        if stimulus is None:
+            reason = "no logfile with stimulus positions for this session"
+            print(f"[{i}/{len(subjects)}] {group}/{participant}: SKIPPED - {reason}")
+            skipped.append({"participant": participant, "group": group, "reason": reason})
+            continue
+        msg = []
+        for trim in WINDOW_BCEA_TRIMS:
+            df, counts = compute_window_bcea(panel, stimulus, trim=trim)
+            df.insert(0, "group", group)
+            df.insert(0, "participant", participant)
+            tables[trim].append(df)
+            counts_rows[trim].append({"participant": participant, "group": group, **counts})
+            msg.append(f"{trim} {counts['n_window_trials_kept']}/{counts['n_window_trials']}")
+        print(f"[{i}/{len(subjects)}] {group}/{participant}: " + ", ".join(msg) +
+              f" trials ({stimulus['logfile']}, offset {stimulus['match_offset_deg']:.2f} deg)")
+
+    wide = None
+    for trim in WINDOW_BCEA_TRIMS:
+        df_windows = pd.concat(tables[trim], ignore_index=True) if tables[trim] else pd.DataFrame()
+        df_windows.to_csv(os.path.join(out_dir, WINDOW_BCEA_CSV.replace(".csv", f"_{trim}.csv")), index=False)
+        summarize_window_bcea(df_windows, counts_rows[trim]).to_csv(
+            os.path.join(out_dir, WINDOW_BCEA_SUMMARY_CSV.replace(".csv", f"_{trim}.csv")), index=False)
+        if df_windows.empty:
+            continue
+        part = df_windows[["participant", "group", "trial_idx"]].copy()
+        part[f"bcea_deg2_{trim}"] = df_windows["bcea_deg2"].where(df_windows["included"])
+        wide = part if wide is None else wide.merge(part, on=["participant", "group", "trial_idx"], how="outer")
+    if wide is not None:
+        wide.insert(2, "trial", wide.pop("trial_idx") + 1)  # 1-100, as in the 'fixation trial N' messages
+        wide.sort_values(["group", "participant", "trial"]).to_csv(os.path.join(out_dir, WINDOW_BCEA_WIDE_CSV), index=False)
+    pd.DataFrame(skipped, columns=["participant", "group", "reason"]).to_csv(
+        os.path.join(out_dir, "window_bcea_skipped_participants.csv"), index=False)
+    print(f"\nSaved {0 if wide is None else len(wide)} trials for {len(counts_rows[WINDOW_BCEA_TRIMS[0]])} participants "
+          f"-> {os.path.join(out_dir, WINDOW_BCEA_WIDE_CSV)}  ({len(skipped)} skipped)")
+    return out_dir
 
 
 def process_participant(group, subject_path, overwrite_annotation=False, cache_dir=None):
@@ -455,7 +738,16 @@ def process_participant(group, subject_path, overwrite_annotation=False, cache_d
     fixations.insert(0, "group", group)
     fixations.insert(0, "participant", participant)
     info.update(fix_counts)
-    return latencies, info, fixations
+
+    windows, window_counts = window_bcea_for_participant(panel, subject_path)
+    if windows is None:  # window BCEA unavailable - latency/fixation BCEA still go ahead
+        info["window_bcea_skipped"] = window_counts
+        windows, window_counts = pd.DataFrame(), {}
+    else:
+        windows.insert(0, "group", group)
+        windows.insert(0, "participant", participant)
+    info.update(window_counts)
+    return latencies, info, fixations, windows
 
 
 def build_latency_table(latency_pars):
@@ -479,20 +771,21 @@ def main(run_dir=None, participant_whitelist=None, overwrite_annotation=False, i
     os.makedirs(out_dir, exist_ok=True)
     print(f"Output directory: {out_dir}")
 
-    latency_pars, infos, skipped, fixation_tables = {}, [], [], []
+    latency_pars, infos, skipped, fixation_tables, window_tables = {}, [], [], [], []
     subjects = [(g, s) for g, s in iter_fxsp_subject_dirs(input_data_path)
                 if participant_whitelist is None or os.path.basename(s) in participant_whitelist]
     for i, (group, subject_path) in enumerate(subjects, 1):
         participant = os.path.basename(subject_path)
         t0 = time.time()
         try:
-            latencies, info, fixations = process_participant(group, subject_path, overwrite_annotation)
+            latencies, info, fixations, windows = process_participant(group, subject_path, overwrite_annotation)
         except Exception as e:
             print(f"[{i}/{len(subjects)}] {group}/{participant}: SKIPPED - {e}")
             skipped.append({"participant": participant, "group": group, "reason": str(e)})
             continue
         infos.append(info)
         fixation_tables.append(fixations)
+        window_tables.append(windows)
         # As test_noam.py: latency_pars is filled BEFORE the < MIN_TRIALS check, so such a
         # participant is still in compiled_latencies.csv - the check only drops them from
         # its per-participant plots/stats. Flagged in skipped_participants.csv here;
@@ -509,6 +802,14 @@ def main(run_dir=None, participant_whitelist=None, overwrite_annotation=False, i
     df_latencies.to_csv(csv_path, index=False)
     if fixation_tables:
         pd.concat(fixation_tables, ignore_index=True).to_csv(fixation_bcea_path(run_dir), index=False)
+    if window_tables:
+        df_windows = pd.concat(window_tables, ignore_index=True)
+        df_windows.to_csv(os.path.join(out_dir, WINDOW_BCEA_CSV), index=False)
+        window_keys = ("participant", "group", "n_window_trials", "n_window_trials_kept", "n_window_trials_no_real_samples",
+                       "n_window_trials_off_stimulus", "n_window_trials_too_few_after_trim",
+                       "stimulus_logfile", "stimulus_match_offset_deg")
+        window_counts = [{k: info[k] for k in window_keys} for info in infos if "n_window_trials" in info]
+        summarize_window_bcea(df_windows, window_counts).to_csv(os.path.join(out_dir, WINDOW_BCEA_SUMMARY_CSV), index=False)
 
     df_info = pd.DataFrame(infos)
     if not df_latencies.empty:
@@ -529,6 +830,11 @@ if __name__ == "__main__":
     parser.add_argument("--run-dir", default=None, help="output run dir (default: feature_analysis/<today>)")
     parser.add_argument("--participants", nargs="+", default=None, help="restrict to these participant names")
     parser.add_argument("--overwrite", action="store_true", help="re-run gazeNET even if a cached annotation exists")
+    parser.add_argument("--window-bcea-only", metavar="OUT_DIR", default=None,
+                        help="compute only the 700-1700 ms window BCEA (no model) into OUT_DIR")
     args = parser.parse_args()
+    if args.window_bcea_only:
+        main_window_bcea(args.window_bcea_only, set(args.participants) if args.participants else None)
+        raise SystemExit
     main(run_dir=args.run_dir, participant_whitelist=set(args.participants) if args.participants else None,
          overwrite_annotation=args.overwrite)

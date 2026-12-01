@@ -11,7 +11,10 @@ for this annotation method - this script only reads Stage 1's saved annotated CS
 does not run model inference itself.
 
 Usage:
-    python run_full_pipeline.py [threshold_based|model_based] [date_str]
+    python run_full_pipeline.py [threshold_based|model_based] [date_str] [--skip-tsc]
+
+--skip-tsc leaves out the last stage, the raw-gaze MS-vs-HC classification
+(gaze_time_series_classification/, runs in the gaze_tsc env, takes hours).
 
 date_str is optional - omit it (recommended) to auto-resolve to whichever Stage 1
 date-folder is most recently on disk for this method (pipeline_config.latest_annotated_gaze_date).
@@ -21,6 +24,7 @@ To run this unattended (the log is also written to <date>/pipeline_run_<method>.
     nohup caffeinate -i python3 -u run_full_pipeline.py model_based > /dev/null 2>&1 &
 """
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -57,7 +61,26 @@ def _save_scores(scores_csv_path):
     fp.save_scores_table(fp.discover_participants(), out_path=scores_csv_path)
 
 
-def run(annotation_method="model_based", date_str=None):
+def _run_gaze_time_series_classification(annotation_method, date_str):
+    """MS-vs-HC classification from raw gaze (gaze_time_series_classification/README.md).
+    It needs aeon + TensorFlow, which live only in the gaze_tsc conda env, so it runs as a
+    separate process with that env's python; its output is streamed into this log. Outputs:
+    <date>/analysis_results/gaze_time_series_classification/. Takes hours."""
+    from gaze_time_series_classification import config as tsc_cfg
+    if not os.path.exists(tsc_cfg.TSC_PYTHON):
+        raise FileNotFoundError(f"gaze_tsc python not found at {tsc_cfg.TSC_PYTHON} "
+                                "(create the env - see gaze_time_series_classification/README.md)")
+    cmd = [tsc_cfg.TSC_PYTHON, "-u", "-m", "gaze_time_series_classification.run",
+           "--method", annotation_method, "--date", date_str]
+    proc = subprocess.Popen(cmd, cwd=os.path.dirname(os.path.abspath(__file__)),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    if proc.wait() != 0:
+        raise RuntimeError(f"gaze_time_series_classification exited with code {proc.returncode}")
+
+
+def run(annotation_method="model_based", date_str=None, skip_tsc=False):
     """Layout (decision 2026-11-12), all under the <Noam_M>/<date>/ folder that holds the
     Stage 1 run being analyzed (pipeline_config.stage1_date_root):
         SDMT_annotated_gaze_<date>_<method>/       Stage 1 (run_preprocessing.py)
@@ -65,7 +88,8 @@ def run(annotation_method="model_based", date_str=None):
         analysis_participant_exclusion_summary.csv
         pipeline_run_<method>.log
         live_board/                                board cache + exports
-        analysis_results/markov/, features/, key_entry_strategy/, symbol_count_over_panels/"""
+        analysis_results/markov/, features/, key_entry_strategy/, symbol_count_over_panels/,
+                         gaze_time_series_classification/"""
     date_str = date_str or pc.latest_annotated_gaze_date(annotation_method)
     if date_str is None:
         raise FileNotFoundError(f"No Stage 1 folder for {annotation_method} - run run_preprocessing.py first.")
@@ -99,6 +123,10 @@ def run(annotation_method="model_based", date_str=None):
         # run's tables (--force, so a rerun never keeps a stale cache).
         ("Live board cache", lambda: _build_live_board_cache(date_root)),
     ]
+    # Last because it takes hours (decision 2026-12-01); --skip-tsc leaves it out.
+    if not skip_tsc:
+        stages.append(("Gaze time-series classification",
+                       lambda: _run_gaze_time_series_classification(annotation_method, date_str)))
 
     results = {}
     for name, fn in stages:
@@ -122,9 +150,10 @@ def run(annotation_method="model_based", date_str=None):
 
 
 if __name__ == "__main__":
-    method_arg = sys.argv[1] if len(sys.argv) > 1 else "model_based"
+    args = [a for a in sys.argv[1:] if a != "--skip-tsc"]
+    method_arg = args[0] if args else "model_based"
     if method_arg not in pc.ANNOTATION_METHODS:
-        print(f"usage: python run_full_pipeline.py [{'|'.join(pc.ANNOTATION_METHODS)}] [date_str]")
+        print(f"usage: python run_full_pipeline.py [{'|'.join(pc.ANNOTATION_METHODS)}] [date_str] [--skip-tsc]")
         sys.exit(1)
-    date_str_arg = sys.argv[2] if len(sys.argv) > 2 else None
-    run(method_arg, date_str_arg)
+    date_str_arg = args[1] if len(args) > 1 else None
+    run(method_arg, date_str_arg, skip_tsc="--skip-tsc" in sys.argv)

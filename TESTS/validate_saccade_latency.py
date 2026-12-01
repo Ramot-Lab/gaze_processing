@@ -93,7 +93,7 @@ def main(n_participants=12, seed=0):
         })
 
         # --- B: new 600 Hz model; C: same labels decimated to 100 Hz ---
-        new, info, _ = sla.process_participant(group, subject_path)
+        new, info, _, _ = sla.process_participant(group, subject_path)
         samples_600 = pd.read_parquet(sla.annotated_cache_path(p, panel["mat_path"], panel["dom_eye"]))
         samples_100 = sla.build_samples_df(panel["gaze"], samples_600["evt"].to_numpy(), decimate=6)
         dec = sla.filter_latencies(sla.compute_trial_latencies(panel["messages"], samples_100, 100))

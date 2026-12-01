@@ -14,9 +14,13 @@ fxsp panel-1 fixation plots, from the tables saccade_latency_analysis.main write
   4. interpolated_pct_in_bcea_fixations_hist.png - over all participants, the % of
      interpolated samples among all samples of that participant's BCEA fixations
      (pooled: sum of interpolated / sum of samples).
+  5. (--window-dir) window_bcea_participant_median_hist.png - over all participants, the
+     median of the per-trial window BCEA (700-1700 ms after each stimulus, no annotation;
+     saccade_latency_analysis.compute_window_bcea), log-spaced bins.
 
 Usage:
   python plot_fxsp_fixation_fraction.py --dir <folder with the two CSVs>
+  python plot_fxsp_fixation_fraction.py --window-dir <folder with the window BCEA CSVs>
 """
 import argparse
 import os
@@ -153,6 +157,28 @@ def plot_interpolated_pct_hist(df_fix, df_people, out_path):
     print(f"Saved {out_path}  (N={len(pct)}, median {pct.median():.2f}%, max {pct.max():.2f}%)")
 
 
+def plot_window_bcea_hist(window_dir):
+    from saccade_latency_analysis import WINDOW_BCEA_SUMMARY_CSV
+    df = pd.read_csv(os.path.join(window_dir, WINDOW_BCEA_SUMMARY_CSV)).merge(load_gender(), on="participant", how="left")
+    df = df.dropna(subset=["window_bcea_deg2_median"])
+    v = df["window_bcea_deg2_median"].to_numpy()
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.hist(v, bins=np.logspace(np.log10(v.min()), np.log10(v.max()), 25), color=BAR_COLOR, edgecolor="white", linewidth=2)
+    ax.set_xscale("log")  # BCEA is an area - right-skewed, log-normal-like across people
+    _median_line(ax, np.median(v), f"median {np.median(v):.3f} deg²")
+    ax.set_xlabel("Participant's median window BCEA (deg², log scale)")
+    ax.set_ylabel("Participants")
+    ax.set_title("fxsp panel 1: BCEA 700-1700 ms after each stimulus (no annotation)\n"
+                 "per trial: real samples within median ± 2 robust SD (1.4826·MAD) on x and y")
+    _style(ax)
+    _demographics_upper_right(demographics_text(df), ax)
+    fig.tight_layout()
+    out_path = os.path.join(window_dir, "window_bcea_participant_median_hist.png")
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved {out_path}  (N={len(v)}, median {np.median(v):.3f} deg²)")
+
+
 def main(folder):
     gender = load_gender()
     df_summary = pd.read_csv(os.path.join(folder, SUMMARY_CSV)).merge(gender, on="participant", how="left")
@@ -172,5 +198,10 @@ def main(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dir", required=True, help="folder holding the two CSVs; plots are written there")
-    main(parser.parse_args().dir)
+    parser.add_argument("--dir", default=None, help="folder holding the two CSVs; plots are written there")
+    parser.add_argument("--window-dir", default=None, help="folder holding the window BCEA CSVs")
+    args = parser.parse_args()
+    if args.dir:
+        main(args.dir)
+    if args.window_dir:
+        plot_window_bcea_hist(args.window_dir)
