@@ -26,9 +26,15 @@ def stage1_dir():
     return pc.annotated_gaze_dir(ANNOTATION_METHOD, STAGE1_DATE)
 
 
+# Results folder override (--out; decision Noam 2026-12-01: data from 12_11_26, results
+# into 01_12_26). None = the date folder holding the Stage 1 run.
+OUTPUT_ROOT = None
+
+
 def run_root():
-    """<Noam_M>/12_11_26 - the date folder holding this Stage 1 run."""
-    return pc.stage1_date_root(ANNOTATION_METHOD, STAGE1_DATE)
+    """Where this run's results (and the scores table it reads) live: OUTPUT_ROOT if set,
+    else <Noam_M>/12_11_26 - the date folder holding this Stage 1 run."""
+    return OUTPUT_ROOT or pc.stage1_date_root(ANNOTATION_METHOD, STAGE1_DATE)
 
 
 def scores_csv():

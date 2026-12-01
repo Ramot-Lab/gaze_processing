@@ -227,6 +227,7 @@ if __name__ == "__main__":
     ap.add_argument("--skip-inception", action="store_true")
     ap.add_argument("--method", default=cfg.ANNOTATION_METHOD)
     ap.add_argument("--date", default=cfg.STAGE1_DATE, help="Stage 1 date (SDMT_annotated_gaze_<date>_...)")
+    ap.add_argument("--out", default=None, help="results folder (default: the Stage 1 date folder)")
     a = ap.parse_args()
-    cfg.ANNOTATION_METHOD, cfg.STAGE1_DATE = a.method, a.date
+    cfg.ANNOTATION_METHOD, cfg.STAGE1_DATE, cfg.OUTPUT_ROOT = a.method, a.date, a.out
     main(dry_run=a.dry_run, skip_inception=a.skip_inception)
